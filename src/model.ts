@@ -18,9 +18,6 @@ const HEADER_SESSION = "x-opencode-session";
 const HEADER_AGENT = "x-opencode-agent";
 const HEADER_CWD = "x-opencode-cwd";
 
-/** A provider logger that already reported the runtime/bootstrap disagreement. */
-const settingsWarned = new WeakSet<(message: string) => void>();
-
 const ABORTED = Symbol("aborted");
 
 type ProviderOptionValues = { sessionID?: string; cwd?: string; agent?: string };
@@ -192,10 +189,13 @@ function isAbortError(error: unknown): boolean {
   return asRecord(error)?.name === "AbortError";
 }
 
-function isSameSettings(a: DevinSettings, b: DevinSettings): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
+/**
+ * Applies the runtime hook options on top of the settings the plugin resolved.
+ * `DevinLanguageModel` is also constructed directly (unit tests, future
+ * callers), so it keeps resolving rather than trusting a pre-merged object.
+ * The runtime/bootstrap disagreement is logged once by `src/index.ts`; this
+ * layer only produces the effective values.
+ */
 function effectiveSettings(deps: DevinLanguageModelDeps): DevinSettings {
   const hookOptions = deps.hookOptions;
   if (!hookOptions || Object.keys(hookOptions).length === 0) return deps.settings;
@@ -203,12 +203,7 @@ function effectiveSettings(deps: DevinLanguageModelDeps): DevinSettings {
   // Overlay per key so bootstrap-only values (binary, maxProcesses, TTLs, …)
   // survive while runtime hook options win where both set the same key.
   const merged = { ...deps.settings, ...hookOptions };
-  const resolved = resolveSettings(merged, deps.env ?? process.env);
-  if (!isSameSettings(resolved, deps.settings) && !settingsWarned.has(deps.log)) {
-    settingsWarned.add(deps.log);
-    deps.log("[devin] providers.devin.settings override the plugin bootstrap settings");
-  }
-  return resolved;
+  return resolveSettings(merged, deps.env ?? process.env);
 }
 
 /**

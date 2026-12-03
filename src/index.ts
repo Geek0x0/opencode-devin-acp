@@ -39,6 +39,21 @@ const POOL_SETTING_KEYS = [
   "cloud",
 ] as const satisfies ReadonlyArray<keyof DevinSettings>;
 
+/**
+ * Keys `providers.devin.settings` can override at runtime. `maxProcesses`,
+ * `idleTTLms` and `modelsTTLms` are deliberately absent: the pool and the
+ * catalog timer read the bootstrap resolution, so a runtime value for them
+ * cannot take effect.
+ */
+const RUNTIME_SETTING_KEYS = [
+  "binary",
+  "permissionMode",
+  "sessionMode",
+  "sandbox",
+  "extraArgs",
+  "processModel",
+] as const satisfies ReadonlyArray<keyof DevinSettings>;
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -113,6 +128,7 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
       /** The runtime resolution the live pool's spawn flags were built from. */
       let poolSettings: DevinSettings | undefined;
       let poolSettingsWarned = false;
+      let runtimeSettingsWarned = false;
 
       const resolveRuntime = (options?: Record<string, unknown>): DevinSettings => {
         try {
@@ -121,6 +137,22 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
           log(`[devin] runtime settings resolution failed: ${errorMessage(error)}; using bootstrap settings`);
           return settings;
         }
+      };
+
+      /**
+       * One log line for the first runtime resolution that differs from the
+       * bootstrap layer on a key the runtime layer can actually apply. The
+       * model no longer compares the merged settings with themselves, which
+       * could never fire in production.
+       */
+      const noteRuntimeOverride = (runtime: DevinSettings): void => {
+        if (runtimeSettingsWarned) return;
+        const changed = RUNTIME_SETTING_KEYS.filter((key) => !sameSetting(settings, runtime, key));
+        if (changed.length === 0) return;
+        runtimeSettingsWarned = true;
+        log(
+          `[devin] providers.devin.settings override the plugin bootstrap settings (${changed.join(", ")})`,
+        );
       };
 
       const ensurePool = (runtime: DevinSettings): SessionPool => {
@@ -211,6 +243,7 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
             createSdkHook({
               createModel: (modelID: string, options?: Record<string, unknown>) => {
                 const runtime = resolveRuntime(options);
+                noteRuntimeOverride(runtime);
                 return new DevinLanguageModel({
                   pool: ensurePool(runtime),
                   modelInfo: modelInfoFor(modelID),

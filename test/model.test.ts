@@ -591,16 +591,13 @@ describe("DevinLanguageModel pool key", () => {
 
 describe("DevinLanguageModel settings", () => {
   it("re-resolves hook options so they win over bootstrap settings", () => {
-    const log = vi.fn();
     const model = makeModel({
       pool: poolWith([leaseFor(scriptedClient({}))]).pool,
       settings: { ...SETTINGS, permissionMode: "normal" },
       hookOptions: { permissionMode: "smart" },
-      log,
     });
 
     expect(model.settings.permissionMode).toBe("smart");
-    expect(log).toHaveBeenCalledTimes(1);
   });
 
   it("keeps bootstrap-only keys when hook options override one key", () => {
@@ -623,25 +620,12 @@ describe("DevinLanguageModel settings", () => {
   });
 
   it("uses bootstrap settings when hook options are empty", () => {
-    const log = vi.fn();
     const model = makeModel({
       pool: poolWith([leaseFor(scriptedClient({}))]).pool,
       settings: { ...SETTINGS, permissionMode: "dangerous" },
       hookOptions: {},
-      log,
     });
 
     expect(model.settings.permissionMode).toBe("dangerous");
-    expect(log).not.toHaveBeenCalled();
-  });
-
-  it("logs the settings disagreement once per provider logger", () => {
-    const log = vi.fn();
-    const pool = poolWith([leaseFor(scriptedClient({}))]).pool;
-
-    makeModel({ pool, hookOptions: { permissionMode: "smart" }, log });
-    makeModel({ pool, hookOptions: { permissionMode: "smart" }, log });
-
-    expect(log).toHaveBeenCalledTimes(1);
   });
 });

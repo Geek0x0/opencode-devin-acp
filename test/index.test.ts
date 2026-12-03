@@ -566,6 +566,24 @@ describe("opencode-devin-plugin entrypoint", () => {
     await dispose?.();
   });
 
+  it("logs one runtime-settings override naming the differing key", async () => {
+    mocks.loadCatalog.mockResolvedValue(TEST_CATALOG);
+    const log = vi.fn();
+    const { ctx, hook } = fakeContext();
+    const dispose = await createPlugin({ log, env: {} }).setup(ctx);
+
+    // The log is emitted when the runtime layer is resolved, before any turn.
+    sdkEvent(hook, { sessionMode: "ask" }).sdk.languageModel("test-model");
+    sdkEvent(hook, { sessionMode: "plan" }).sdk.languageModel("test-model");
+
+    const overrides = log.mock.calls
+      .map(([message]) => String(message))
+      .filter((message) => message.includes("override the plugin bootstrap settings"));
+    expect(overrides).toHaveLength(1);
+    expect(overrides[0]).toContain("sessionMode");
+    await dispose?.();
+  });
+
   it("installs the permission handler on the created client", async () => {
     mocks.loadCatalog.mockResolvedValue(TEST_CATALOG);
     const fake = fakeAcpChild({ askPermission: true });

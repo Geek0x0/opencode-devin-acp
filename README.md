@@ -105,10 +105,14 @@ readable during plugin `setup`:
 | Bootstrap | `plugins[].options.settings` | plugin setup, before any model call | `binary`, `modelsTTLms`, `maxProcesses`, `idleTTLms`, `cloud` (other keys are accepted too) |
 | Runtime | `providers.devin.settings` | `sdk` hook, on the first model call | `permissionMode`, `sessionMode`, `sandbox`, `extraArgs`, `processModel` |
 
-Runtime values win per key over bootstrap values. A single
-`[devin] providers.devin.settings override the plugin bootstrap settings` log
-line records the first disagreement. The pool captures the spawn-relevant
-settings when it is created; changing one of them later logs
+For the runtime keys (`binary`, `permissionMode`, `sessionMode`, `sandbox`,
+`extraArgs`, `processModel`) a runtime value wins per key over the bootstrap
+value. A single `[devin] providers.devin.settings override the plugin bootstrap
+settings` log line (it names the differing keys) records the first
+disagreement. `maxProcesses`, `idleTTLms` and `modelsTTLms` are bootstrap-only:
+the pool and the catalog timer read the values resolved during setup, so a
+runtime value for them does not take effect. The pool also captures the
+spawn-relevant settings when it is created; changing one of them later logs
 `ignoring provider settings change (...)` and requires a plugin reload, because
 one pool keeps the `maxProcesses` bound.
 
@@ -163,7 +167,7 @@ flag. Under `accept-edits`:
 | Edit / write inside the ACP session workspace | No — auto-approved by Devin |
 | Write outside the session workspace | Yes |
 | `Exec(...)` / shell command | Yes |
-| `fs/readTextFile` | Served by opencode's process (no popup) |
+| `fs/readTextFile` | **No** — the plugin reads the file directly with node `fs` and never calls `ctx.permission.assert`. Any file the opencode process can read is readable by Devin; opencode's `read` permission rules are not consulted. |
 | `fs/writeTextFile` | Not supported; the request is answered with a JSON-RPC error |
 
 Requests are mapped onto opencode's permission actions (`read`, `edit`, `bash`)
@@ -227,13 +231,14 @@ devin auth status   # must say "Logged in"
 npm run test:e2e    # DEVIN_E2E=1 vitest run test/e2e
 ```
 
-It drives the real plugin wiring and makes two turns:
+It drives the real plugin wiring and makes three turns:
 
-1. a read-only prompt that must stream non-empty text;
-2. a shell command that writes outside the session workspace, which must raise a
-   permission request; the test rejects it, requires that a request was raised,
-   and asserts that the target file does not exist, whether Devin continued or
-   aborted the turn.
+1. a long-running prompt that is aborted mid-turn; within 3 s the pool reports
+   no live entry and every spawned `devin acp` child has exited;
+2. a read-only prompt that must stream non-empty text;
+3. a shell command that writes outside the session workspace, which must raise a
+   permission request targeting that path; the test rejects it and asserts that
+   the target file does not exist, whether Devin continued or aborted the turn.
 
 `DEVIN_E2E_MODEL` overrides the model id (default `swe-2-1-medium`, a Free
 variant). Without `DEVIN_E2E`, the suite is skipped and no network or auth is

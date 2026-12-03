@@ -1,26 +1,35 @@
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LanguageModelV3 } from "@ai-sdk/provider";
 import type { Plugin as OpenCodePlugin } from "@opencode/plugin";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { SessionPool } from "../../src/acp/pool.js";
+import { AcpRpcError } from "../../src/acp/rpc.js";
+import { spawnDevin } from "../../src/acp/spawn.js";
 import { createPlugin } from "../../src/index.js";
+import { AcpFatalError, AcpRestartError, type PoolKey } from "../../src/types.js";
 
 /**
  * Gated end-to-end test: it uses the real plugin wiring, the real `devin`
- * binary, the real account and the real network. Without `DEVIN_E2E` the whole
- * suite is skipped, so `npx vitest run` never needs auth or connectivity.
+ * binary, the real account and the real network. Unless `DEVIN_E2E` is exactly
+ * `1` the whole suite is skipped, so `npx vitest run` never needs auth or
+ * connectivity.
  *
  * Run with `DEVIN_E2E=1 npx vitest run test/e2e` (or `npm run test:e2e`).
  * `DEVIN_E2E_MODEL` overrides the model id; the default is a Free variant so
- * the two turns do not consume paid quota.
+ * the turns do not consume paid quota.
  */
-const ENABLED = Boolean(process.env.DEVIN_E2E);
+const ENABLED = process.env.DEVIN_E2E === "1";
 const MODEL_ID = process.env.DEVIN_E2E_MODEL ?? "swe-2-1-medium";
 const SETUP_TIMEOUT_MS = 120_000;
+const ABORT_TURN_TIMEOUT_MS = 180_000;
 const READ_TURN_TIMEOUT_MS = 180_000;
 const PERMISSION_TURN_TIMEOUT_MS = 240_000;
+/** Spec §10: abort must leave no child process within 3 s. */
+const ABORT_SHUTDOWN_MS = 3_000;
 const OPENCODE_SESSION = "ses_devin_e2e";
 
 type PermissionCall = {
@@ -32,19 +41,40 @@ type PermissionCall = {
 
 type RunTurnOptions = {
   /**
-   * A rejected permission may still end the turn with an `error` part. The
-   * permission scenario only asserts the artifact, so it tolerates that;
-   * infrastructure failures are still caught by the permission-call assertion.
+   * A rejected permission may still end the turn with an `error` part. Only
+   * that expected rejection/abort path is tolerated: transport deaths
+   * (`AcpRpcError` with `transport: true`), `AcpFatalError` and
+   * `AcpRestartError` still fail the test.
    */
   tolerateError?: boolean;
 };
+
+function isInfrastructureError(error: unknown): boolean {
+  if (error instanceof AcpRpcError) return error.transport;
+  return error instanceof AcpFatalError || error instanceof AcpRestartError;
+}
+
+function childAlive(child: ChildProcessWithoutNullStreams): boolean {
+  return child.exitCode === null && child.signalCode === null;
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs: number, what: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
 
 describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
   let sessionDir: string;
   let outsideDir: string;
   let artifactPath: string;
   let dispose: (() => Promise<void> | void) | undefined;
+  let restoreAcquire: (() => void) | undefined;
+  let capturedPool: SessionPool | undefined;
   let model: LanguageModelV3;
+  const children: ChildProcessWithoutNullStreams[] = [];
   const permissionCalls: PermissionCall[] = [];
   const logs: string[] = [];
 
@@ -52,6 +82,18 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
     sessionDir = await mkdtemp(join(tmpdir(), "devin-e2e-session-"));
     outsideDir = await mkdtemp(join(tmpdir(), "devin-e2e-outside-"));
     artifactPath = join(outsideDir, "permission-artifact.txt");
+
+    // The pool is private to `createPlugin`; capture the instance from its
+    // first `acquire` so the abort case can assert `liveCount === 0`.
+    const originalAcquire = SessionPool.prototype.acquire;
+    const acquireSpy = vi.spyOn(SessionPool.prototype, "acquire").mockImplementation(function (
+      this: SessionPool,
+      key: PoolKey,
+    ) {
+      capturedPool = this;
+      return originalAcquire.call(this, key);
+    });
+    restoreAcquire = () => acquireSpy.mockRestore();
 
     let sdkCallback: ((event: any) => void) | undefined;
     const ctx = {
@@ -93,9 +135,17 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
       },
     } as unknown as OpenCodePlugin.Context;
 
+    // Record every real child so the abort case can check it exited.
+    const spawn = (opts: Parameters<typeof spawnDevin>[0]): ChildProcessWithoutNullStreams => {
+      const child = spawnDevin(opts);
+      children.push(child);
+      return child;
+    };
+
     const cleanup = await createPlugin({
       log: (message) => logs.push(message),
       env: process.env,
+      spawn,
     }).setup(ctx);
     if (typeof cleanup === "function") dispose = cleanup;
 
@@ -106,43 +156,128 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
   }, SETUP_TIMEOUT_MS);
 
   afterAll(async () => {
-    await dispose?.();
-    if (sessionDir !== undefined) await rm(sessionDir, { recursive: true, force: true });
-    if (outsideDir !== undefined) await rm(outsideDir, { recursive: true, force: true });
+    try {
+      await dispose?.();
+    } finally {
+      try {
+        restoreAcquire?.();
+      } finally {
+        try {
+          if (sessionDir !== undefined) await rm(sessionDir, { recursive: true, force: true });
+        } finally {
+          if (outsideDir !== undefined) await rm(outsideDir, { recursive: true, force: true });
+        }
+      }
+    }
   }, 60_000);
 
   async function runTurn(text: string, timeoutMs: number, options: RunTurnOptions = {}): Promise<string> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const { stream } = await model.doStream({
-      prompt: [{ role: "user", content: [{ type: "text", text }] }],
-      headers: {
-        "x-opencode-session": OPENCODE_SESSION,
-        "x-opencode-agent": "build",
-        "x-opencode-cwd": sessionDir,
-      },
-      abortSignal: controller.signal,
-    });
-
-    const reader = stream.getReader();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const deltas: string[] = [];
     try {
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text }] }],
+        headers: {
+          "x-opencode-session": OPENCODE_SESSION,
+          "x-opencode-agent": "build",
+          "x-opencode-cwd": sessionDir,
+        },
+        abortSignal: controller.signal,
+      });
+
+      const reader = stream.getReader();
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value.type === "text-delta") deltas.push(value.delta);
-        if (value.type === "error" && !options.tolerateError) {
+        if (value.type === "error") {
           const error = (value as { error?: unknown }).error;
-          throw error instanceof Error ? error : new Error(String(error));
+          if (!options.tolerateError || isInfrastructureError(error)) {
+            throw error instanceof Error ? error : new Error(String(error));
+          }
         }
       }
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
     }
 
     if (controller.signal.aborted) throw new Error(`Devin turn exceeded ${timeoutMs} ms`);
     return deltas.join("");
   }
+
+  it(
+    "aborts a running turn and leaves no devin acp child",
+    async () => {
+      const controller = new AbortController();
+      const { stream } = await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Write a detailed 3000-word essay about the history of computing. Do not use any tools.",
+              },
+            ],
+          },
+        ],
+        headers: {
+          "x-opencode-session": OPENCODE_SESSION,
+          "x-opencode-agent": "build",
+          "x-opencode-cwd": sessionDir,
+        },
+        abortSignal: controller.signal,
+      });
+
+      const reader = stream.getReader();
+      try {
+        await waitUntil(
+          () => capturedPool !== undefined && capturedPool.liveCount > 0 && children.length > 0,
+          ABORT_TURN_TIMEOUT_MS,
+          "the devin acp child to start",
+        );
+
+        // Abort only once the turn has produced something, so the signal lands
+        // mid-turn rather than before the prompt was sent.
+        const first = await reader.read();
+        expect(first.done).toBe(false);
+        const part = first.value;
+        if (part?.type === "error") {
+          const error = (part as { error?: unknown }).error;
+          throw error instanceof Error ? error : new Error(String(error));
+        }
+
+        controller.abort();
+        for (;;) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+
+      const deadline = Date.now() + ABORT_SHUTDOWN_MS;
+      while (
+        Date.now() < deadline &&
+        ((capturedPool?.liveCount ?? 0) > 0 || children.some(childAlive))
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+
+      const strayPids = children.filter(childAlive).map((child) => child.pid);
+      expect(
+        capturedPool?.liveCount,
+        `pool still has live entries; running pids=${JSON.stringify(strayPids)}; plugin logs:\n${logs.join("\n")}`,
+      ).toBe(0);
+      expect(
+        strayPids,
+        `devin acp children still running after abort; plugin logs:\n${logs.join("\n")}`,
+      ).toEqual([]);
+    },
+    ABORT_TURN_TIMEOUT_MS,
+  );
 
   it(
     "streams non-empty text for a read-only prompt",
@@ -165,12 +300,18 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
 
       await runTurn(prompt, PERMISSION_TURN_TIMEOUT_MS, { tolerateError: true });
 
-      // The prompt must exercise the bridge: the ACP session defaults to
-      // `accept-edits`, so only Exec / out-of-workspace writes raise a request.
+      // The prompt must exercise the bridge on the target: the ACP session
+      // defaults to `accept-edits`, so only Exec / out-of-workspace writes
+      // raise a request, and it must name the outside directory.
+      const targeted = permissionCalls.find(
+        (call) =>
+          (call.action === "bash" || call.action === "edit") &&
+          call.resources.some((resource) => resource.includes(outsideDir)),
+      );
       expect(
-        permissionCalls.length,
-        `no permission request was raised; plugin logs:\n${logs.join("\n")}`,
-      ).toBeGreaterThan(0);
+        targeted,
+        `no bash/edit permission request targeted ${outsideDir}; captured ${JSON.stringify(permissionCalls)}; plugin logs:\n${logs.join("\n")}`,
+      ).toBeDefined();
       // Only outcome assertion: whether Devin continued or aborted the turn
       // after the rejection, the target must not exist.
       expect(existsSync(artifactPath)).toBe(false);
