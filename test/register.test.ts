@@ -133,6 +133,23 @@ describe("registerProvider", () => {
     });
     expect(log).toHaveBeenCalledWith(expect.stringContaining("default"));
   });
+
+  it("uses a caller-supplied default model id when no models exist", () => {
+    const { editor, calls } = fakeEditor();
+
+    registerProvider(editor, { models: [], families: [] }, defaultSettings(), {
+      log: vi.fn(),
+      defaultModelID: "swe-2-1-high",
+    });
+
+    expect(calls[0]!.models).toHaveLength(1);
+    expect(calls[0]!.models[0]).toMatchObject({
+      id: "swe-2-1-high",
+      modelID: "swe-2-1-high",
+      name: "swe-2-1-high",
+      providerID: "devin",
+    });
+  });
 });
 
 describe("createSdkHook", () => {
@@ -163,7 +180,7 @@ describe("createSdkHook", () => {
 });
 
 describe("defaultSettings", () => {
-  it("matches the spec defaults until task 5b resolves real settings", () => {
+  it("delegates to resolveSettings for the spec defaults", () => {
     expect(defaultSettings()).toEqual({
       binary: "devin",
       permissionMode: "normal",

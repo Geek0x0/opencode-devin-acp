@@ -1,5 +1,6 @@
 import type { LanguageModelV3 } from "@ai-sdk/provider";
 import type { ProviderEditor } from "@opencode/plugin/promise/provider";
+import { resolveSettings } from "./config.js";
 import type { Catalog, DevinSettings, ModelInfo } from "./types.js";
 
 export const PROVIDER_ID = "devin";
@@ -10,20 +11,19 @@ export const PROVIDER_PACKAGE = "aisdk:devin";
 /** Stage 0 defaults used until the catalog supplies real limits. */
 const DEFAULT_CONTEXT_TOKENS = 262_144;
 const DEFAULT_OUTPUT_TOKENS = 32_768;
-const DEFAULT_MODELS_TTL_MS = 86_400_000;
-const DEFAULT_MAX_PROCESSES = 8;
-const DEFAULT_IDLE_TTL_MS = 1_800_000;
 
 type ProviderInput = Parameters<ProviderEditor["add"]>[0];
 type OpenCodeModelInfo = ProviderInput["models"][number];
 
 export type RegisterDeps = {
   /**
-   * Hand-written `providers.devin.models` entries. Config parsing lands with
-   * task 5b, so production callers pass nothing and get the single `default`
-   * model when the catalog is unusable.
+   * Hand-written model entries. `providers.devin.models` is applied by
+   * opencode after plugin transforms run, so production callers cannot read
+   * it here; the middle level stays available for callers that have it.
    */
   fallbackModels?: readonly ModelInfo[];
+  /** `DEVIN_MODEL` override for the last-resort model id. */
+  defaultModelID?: string;
   log?: (message: string) => void;
 };
 
@@ -112,8 +112,12 @@ export function registerProvider(
   }
 
   if (models.length === 0) {
+    const defaultModel =
+      deps.defaultModelID === undefined
+        ? DEFAULT_MODEL
+        : { ...DEFAULT_MODEL, modelID: deps.defaultModelID, name: deps.defaultModelID };
     log("[devin] no models available; registering a single default model");
-    models = [toOpenCodeModel(DEFAULT_MODEL)];
+    models = [toOpenCodeModel(defaultModel)];
   }
 
   editor.add({ info: providerInfo(), models });
@@ -139,18 +143,7 @@ export function createSdkHook(deps: CreateSdkHookDeps): (event: SdkHookEvent) =>
   };
 }
 
-/** TODO(task-5b): `resolveSettings` replaces this local default. */
+/** One defaults owner: the pure `resolveSettings` implementation. */
 export function defaultSettings(): DevinSettings {
-  return {
-    binary: "devin",
-    permissionMode: "normal",
-    sessionMode: "accept-edits",
-    sandbox: false,
-    processModel: "in-process",
-    modelsTTLms: DEFAULT_MODELS_TTL_MS,
-    maxProcesses: DEFAULT_MAX_PROCESSES,
-    idleTTLms: DEFAULT_IDLE_TTL_MS,
-    extraArgs: [],
-    cloud: false,
-  };
+  return resolveSettings(undefined, {});
 }
