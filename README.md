@@ -31,7 +31,7 @@ Concretely:
   `session/request_permission`.
 - The plugin never silently allows a request. A denial is answered with
   `reject_once`; Devin treats it as a failed tool call and may continue the
-  turn (measured behavior, see `docs/superpowers/notes/stage0-findings.md`).
+  turn (observed against a real `devin acp` session during development).
 
 If you need a provider that only emits tokens and never touches the filesystem,
 this plugin is not that. Choose a plain model provider instead.
