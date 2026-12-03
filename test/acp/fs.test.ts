@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import type { Plugin as OpenCodePlugin } from "@opencode/plugin";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AcpClient, createReadFileHandler } from "../../src/acp/client.js";
@@ -115,6 +115,29 @@ describe("ACP fs/readTextFile handler", () => {
     const response = await rpc.inbound("fs/readTextFile", { path: rel });
 
     expect(response).toEqual({ result: { content: "relative\n" } });
+  });
+
+  it("resolves a relative path against the handler's own cwd", async () => {
+    const fileA = await tempFile("tree A\n");
+    const fileB = await tempFile("tree B\n");
+    const dirA = dirname(fileA);
+    const dirB = dirname(fileB);
+
+    const a = makeClient();
+    a.client.setReadFileHandler(createReadFileHandler(dirA));
+    const b = makeClient();
+    b.client.setReadFileHandler(createReadFileHandler(dirB));
+
+    expect(await a.rpc.inbound("fs/readTextFile", { path: "sample.txt" })).toEqual({
+      result: { content: "tree A\n" },
+    });
+    expect(await b.rpc.inbound("fs/readTextFile", { path: "sample.txt" })).toEqual({
+      result: { content: "tree B\n" },
+    });
+    // Absolute paths are unaffected by the handler's cwd.
+    expect(await a.rpc.inbound("fs/readTextFile", { path: fileB })).toEqual({
+      result: { content: "tree B\n" },
+    });
   });
 
   it("answers a missing path with a JSON-RPC error", async () => {
@@ -313,6 +336,39 @@ describe("index fs handler wiring", () => {
       ]);
     } finally {
       install.mockRestore();
+      await dispose?.();
+    }
+  });
+
+  it("resolves a relative ACP read against each pool client's own session cwd", async () => {
+    mocks.loadCatalog.mockResolvedValue({ models: [TEST_MODEL], families: ["test"] });
+    const dirA = dirname(await tempFile("session A\n"));
+    const dirB = dirname(await tempFile("session B\n"));
+    const children: FakeReadChild[] = [];
+    const spawn = vi.fn(() => {
+      const fake = fakeReadChild("sample.txt");
+      children.push(fake);
+      return fake.child;
+    });
+    const { ctx, hook } = fakeContext();
+    const dispose = await createPlugin({ log: vi.fn(), env: {}, spawn }).setup(ctx);
+
+    try {
+      const event = sdkEvent(hook);
+      await runPrompt(event.sdk.languageModel("test-model"), {
+        "x-opencode-session": "ses_a",
+        "x-opencode-cwd": dirA,
+      });
+      await runPrompt(event.sdk.languageModel("test-model"), {
+        "x-opencode-session": "ses_b",
+        "x-opencode-cwd": dirB,
+      });
+
+      expect(children.map((fake) => fake.reads)).toEqual([
+        [{ result: { content: "session A\n" } }],
+        [{ result: { content: "session B\n" } }],
+      ]);
+    } finally {
       await dispose?.();
     }
   });

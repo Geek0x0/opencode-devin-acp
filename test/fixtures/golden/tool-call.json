@@ -11,6 +11,7 @@
     }
   ],
   "expected": [
+    { "type": "stream-start", "warnings": [] },
     { "type": "tool-input-start", "id": "toolu_1", "toolName": "write", "providerExecuted": true },
     { "type": "tool-input-delta", "id": "toolu_1", "delta": "{\"file_path\":\"/tmp/a\",\"content\":\"hi\"}" },
     { "type": "tool-input-end", "id": "toolu_1" },
@@ -20,6 +21,13 @@
       "toolName": "write",
       "input": "{\"file_path\":\"/tmp/a\",\"content\":\"hi\"}",
       "providerExecuted": true
+    },
+    {
+      "type": "tool-result",
+      "toolCallId": "toolu_1",
+      "toolName": "write",
+      "result": { "error": "turn ended before the tool completed" },
+      "isError": true
     },
     {
       "type": "finish",

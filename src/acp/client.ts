@@ -48,14 +48,16 @@ function positiveInteger(value: unknown): number | undefined {
  *
  * Deliberately uses node `fs` with no path containment guard: an ACP read is
  * equivalent to opencode's own read permission (spec §7.8 / §13.13). Relative
- * paths resolve against the process cwd. Missing or unreadable paths reject
- * with an `AcpRpcError`, so the transport answers a JSON-RPC error instead of
- * letting a bare fs exception escape.
+ * paths resolve against `cwd` (the owning ACP session's directory), or the
+ * process cwd when none is given, so pool clients for different session
+ * directories never read each other's trees. Missing or unreadable paths
+ * reject with an `AcpRpcError`, so the transport answers a JSON-RPC error
+ * instead of letting a bare fs exception escape.
  */
-export function createReadFileHandler(): (path: string) => Promise<string> {
+export function createReadFileHandler(cwd?: string): (path: string) => Promise<string> {
   return async (path) => {
     try {
-      return await readFile(resolve(path), "utf8");
+      return await readFile(cwd === undefined ? resolve(path) : resolve(cwd, path), "utf8");
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new AcpRpcError(`fs/readTextFile failed for ${path}: ${detail}`, -32603);

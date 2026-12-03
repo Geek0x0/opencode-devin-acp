@@ -33,6 +33,7 @@
     }
   ],
   "expected": [
+    { "type": "stream-start", "warnings": [] },
     { "type": "tool-input-start", "id": "t1", "toolName": "exec", "providerExecuted": true },
     { "type": "tool-input-delta", "id": "t1", "delta": "{\"command\":\"ls\"}" },
     { "type": "tool-input-end", "id": "t1" },

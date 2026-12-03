@@ -279,6 +279,79 @@ describe("SessionPool crash restart", () => {
     expect(pool.pendingCount).toBe(0);
   });
 
+  it("accounts a transport death during init as a crash: one rebuild, then AcpFatalError and fail fast", async () => {
+    const { createClient: createBase, clients } = fakeFactory();
+    const createClient = vi.fn((k: PoolKey) => {
+      const client = createBase(k);
+      client.init = vi.fn(() => transportCrash());
+      return client;
+    });
+    const pool = makePool({ createClient });
+    const k = key();
+
+    await expect(pool.acquire(k)).rejects.toBeInstanceOf(AcpRpcError);
+    expect(createClient).toHaveBeenCalledTimes(1);
+
+    await expect(pool.acquire(k)).rejects.toBeInstanceOf(AcpFatalError);
+    expect(createClient.mock.calls.length).toBeLessThanOrEqual(2);
+    const spawned = createClient.mock.calls.length;
+
+    await expect(pool.acquire(k)).rejects.toBeInstanceOf(AcpFatalError);
+    expect(createClient).toHaveBeenCalledTimes(spawned);
+    for (const client of clients) expect(client.close).toHaveBeenCalledTimes(1);
+    expect(pool.liveCount).toBe(0);
+    expect(pool.pendingCount).toBe(0);
+  });
+
+  it("accounts a transport death during session/new like one during initialize", async () => {
+    const { createClient: createBase } = fakeFactory();
+    const createClient = vi.fn((k: PoolKey) => {
+      const client = createBase(k);
+      client.newSession = vi.fn(() => transportCrash());
+      return client;
+    });
+    const pool = makePool({ createClient });
+    const k = key();
+
+    await expect(pool.acquire(k)).rejects.toBeInstanceOf(AcpRpcError);
+    await expect(pool.acquire(k)).rejects.toBeInstanceOf(AcpFatalError);
+    await expect(pool.acquire(k)).rejects.toBeInstanceOf(AcpFatalError);
+    expect(createClient).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers when only the first init dies with a transport error", async () => {
+    const { createClient: createBase } = fakeFactory();
+    const createClient = vi.fn((k: PoolKey) => {
+      const client = createBase(k);
+      if (createClient.mock.calls.length === 1) client.init = vi.fn(() => transportCrash());
+      return client;
+    });
+    const pool = makePool({ createClient });
+    const k = key();
+
+    await expect(pool.acquire(k)).rejects.toBeInstanceOf(AcpRpcError);
+    const lease = await pool.acquire(k);
+    expect(createClient).toHaveBeenCalledTimes(2);
+    expect(lease.sessionId).toBe("acp-session-1");
+    lease.release();
+  });
+
+  it("keeps closing the entry on a non-transport init failure without spending the restart", async () => {
+    const { createClient: createBase } = fakeFactory();
+    const createClient = vi.fn((k: PoolKey) => {
+      const client = createBase(k);
+      if (createClient.mock.calls.length === 1) client.init = vi.fn(async () => Promise.reject(new AcpRpcError("bad", -32603)));
+      return client;
+    });
+    const pool = makePool({ createClient });
+    const k = key();
+
+    await expect(pool.acquire(k)).rejects.toThrow("bad");
+    const lease = await pool.acquire(k);
+    expect(createClient).toHaveBeenCalledTimes(2);
+    lease.release();
+  });
+
   it("fails a rebuild whose ready never settles within the acquire timeout", async () => {
     const { createClient: createBase, clients } = fakeFactory([() => transportCrash()]);
     const neverReady = new Promise<void>(() => {});
@@ -441,9 +514,9 @@ describe("DevinLanguageModel crash replay", () => {
     const parts = await collect(model, callOptions());
 
     expect(acquire).toHaveBeenCalledTimes(2);
-    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
-    expect(parts[0].error).toBeInstanceOf(AcpRestartError);
-    expect(parts[1].finishReason.unified).toBe("other");
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "error", "finish"]);
+    expect(parts[1].error).toBeInstanceOf(AcpRestartError);
+    expect(parts[2].finishReason.unified).toBe("other");
   });
 
   it("does not retry AcpFatalError", async () => {
@@ -456,8 +529,8 @@ describe("DevinLanguageModel crash replay", () => {
     const parts = await collect(model, callOptions());
 
     expect(acquire).toHaveBeenCalledTimes(1);
-    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
-    expect(parts[0].error).toBeInstanceOf(AcpFatalError);
-    expect(parts[1].finishReason.unified).toBe("other");
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "error", "finish"]);
+    expect(parts[1].error).toBeInstanceOf(AcpFatalError);
+    expect(parts[2].finishReason.unified).toBe("other");
   });
 });

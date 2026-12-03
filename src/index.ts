@@ -201,8 +201,9 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
               }),
             );
             // Every pool client (including crash rebuilds) serves ACP fs reads
-            // through node fs; the client has no default reader.
-            client.setReadFileHandler(createReadFileHandler());
+            // through node fs, resolving relative paths against the session's
+            // own cwd; the client has no default reader.
+            client.setReadFileHandler(createReadFileHandler(key.cwd));
             rpc.start();
             return client;
           },

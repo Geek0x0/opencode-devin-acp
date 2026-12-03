@@ -11,6 +11,7 @@
     }
   ],
   "expected": [
+    { "type": "stream-start", "warnings": [] },
     { "type": "reasoning-start", "id": "reasoning-0" },
     { "type": "reasoning-delta", "id": "reasoning-0", "delta": "Think" },
     { "type": "reasoning-delta", "id": "reasoning-0", "delta": "ing" },

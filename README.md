@@ -201,7 +201,13 @@ Changing `sessionMode` changes Devin's behavior, not opencode's coverage:
 - **One crash restart per pool key.** A pool key is
   `session + model + cwd + agent`. Its process gets one automatic restart; a
   second crash makes that key permanently fatal for the pool's lifetime. Reload
-  the plugin (or move the session) to get a new process.
+  the plugin (or move the session) to get a new process. A process that dies
+  while starting (`initialize`/`session/new`) counts as a crash the same way.
+- **A crash replays the turn only before anything streamed.** If the process
+  dies after the first streamed part (text, reasoning, tool call, plan), the
+  turn ends with an error instead of replaying, so output is not duplicated
+  and side effects already performed are not repeated. Tool calls still open
+  at that point are closed with an error result.
 - **The system prompt is text on the first turn only.** opencode's system
   prompt is prepended to the ACP session's first prompt. Devin may treat it as
   user text, and it is not re-sent on later turns of the same ACP session.

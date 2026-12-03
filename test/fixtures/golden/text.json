@@ -11,6 +11,7 @@
     }
   ],
   "expected": [
+    { "type": "stream-start", "warnings": [] },
     { "type": "text-start", "id": "text-0" },
     { "type": "text-delta", "id": "text-0", "delta": "Hel" },
     { "type": "text-delta", "id": "text-0", "delta": "lo" },

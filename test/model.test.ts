@@ -268,7 +268,7 @@ describe("DevinLanguageModel.doStream stop reasons", () => {
 
     const parts = await collect(model, callOptions());
 
-    expect(parts.map((part) => part.type)).toEqual(["finish"]);
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "finish"]);
     expect(finishOf(parts).finishReason.unified).toBe("other");
   });
 });
@@ -552,7 +552,7 @@ describe("DevinLanguageModel.doStream request guards", () => {
 
       expect(acquire).not.toHaveBeenCalled();
       expect(client.prompt).not.toHaveBeenCalled();
-      expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
+      expect(parts.map((part) => part.type)).toEqual(["stream-start", "error", "finish"]);
       expect(log).toHaveBeenCalledWith(expect.stringContaining(kind));
     },
   );
@@ -731,8 +731,8 @@ describe("DevinLanguageModel.doStream request guards", () => {
     );
 
     expect(client.prompt).toHaveBeenCalledTimes(1);
-    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
-    expect((parts[0].error as Error).message).toMatch(/no new user message/);
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "error", "finish"]);
+    expect((parts[1].error as Error).message).toMatch(/no new user message/);
   });
 
   it("runs a primary request through the pool", async () => {
@@ -758,8 +758,8 @@ describe("DevinLanguageModel.doStream request guards", () => {
     const parts = await collect(model, callOptions({ headers: { "x-opencode-cwd": "/tmp/work" } }));
 
     expect(acquire).not.toHaveBeenCalled();
-    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
-    expect((parts[0].error as Error).message).toMatch(/missing opencode session id/);
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "error", "finish"]);
+    expect((parts[1].error as Error).message).toMatch(/missing opencode session id/);
   });
 });
 
@@ -773,10 +773,10 @@ describe("DevinLanguageModel.doStream failures", () => {
 
     const parts = await collect(model, callOptions());
 
-    expect(parts[0]).toMatchObject({ type: "error" });
-    expect((parts[0].error as Error).message).toBe("pool exhausted");
-    expect(parts[1].type).toBe("finish");
-    expect(parts[1].finishReason.unified).toBe("other");
+    expect(parts[1]).toMatchObject({ type: "error" });
+    expect((parts[1].error as Error).message).toBe("pool exhausted");
+    expect(parts[2].type).toBe("finish");
+    expect(parts[2].finishReason.unified).toBe("other");
     expect(acquire).toHaveBeenCalledTimes(1);
   });
 
@@ -854,8 +854,66 @@ describe("DevinLanguageModel.doStream failures", () => {
     const parts = await collect(model, callOptions());
 
     expect(acquire).toHaveBeenCalledTimes(2);
-    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "error", "finish"]);
     expect(finishOf(parts).finishReason.unified).toBe("other");
+  });
+
+  it("does not replay a turn that crashed after streaming a text delta", async () => {
+    const first = scriptedClient({
+      error: restartError(),
+      updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } }],
+    });
+    const second = scriptedClient({
+      stopReason: "end_turn",
+      updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "replayed" } }],
+    });
+    const firstLease = leaseFor(first, "acp-first");
+    const { pool, acquire } = poolWith([firstLease, leaseFor(second, "acp-second")]);
+    const model = makeModel({ pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(first.prompt).toHaveBeenCalledTimes(1);
+    expect(second.prompt).not.toHaveBeenCalled();
+    expect(parts.map((part) => part.type)).toEqual([
+      "stream-start",
+      "text-start",
+      "text-delta",
+      "text-end",
+      "error",
+      "finish",
+    ]);
+    expect(parts.filter((part) => part.type === "text-start")).toHaveLength(1);
+    expect(parts.find((part) => part.type === "error").error).toBeInstanceOf(AcpRestartError);
+    expect(finishOf(parts).finishReason).toEqual({ unified: "other", raw: "error" });
+    expect(firstLease.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not replay a turn that crashed after a tool call and closes the dangling call", async () => {
+    const first = scriptedClient({
+      error: restartError(),
+      updates: [{ sessionUpdate: "tool_call", toolCallId: "t1", kind: "execute", rawInput: { command: "touch x" } }],
+    });
+    const second = scriptedClient({ stopReason: "end_turn" });
+    const { pool, acquire } = poolWith([leaseFor(first, "acp-first"), leaseFor(second, "acp-second")]);
+    const model = makeModel({ pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(second.prompt).not.toHaveBeenCalled();
+    expect(parts.filter((part) => part.type === "tool-call")).toHaveLength(1);
+    expect(parts.filter((part) => part.type === "tool-result")).toEqual([
+      {
+        type: "tool-result",
+        toolCallId: "t1",
+        toolName: "execute",
+        result: { error: "turn ended before the tool completed" },
+        isError: true,
+      },
+    ]);
+    expect(parts.slice(-2).map((part) => part.type)).toEqual(["error", "finish"]);
   });
 
   it("does not retry an AcpFatalError", async () => {
@@ -867,9 +925,114 @@ describe("DevinLanguageModel.doStream failures", () => {
     const parts = await collect(model, callOptions());
 
     expect(acquire).toHaveBeenCalledTimes(1);
-    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "error", "finish"]);
     expect(finishOf(parts).finishReason.unified).toBe("other");
     expect(lease.release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("DevinLanguageModel.doStream dangling tool calls", () => {
+  it("closes an in-progress tool call with one synthetic error result at turn end", async () => {
+    const client = scriptedClient({
+      stopReason: "end_turn",
+      updates: [
+        { sessionUpdate: "tool_call", toolCallId: "done", kind: "execute", rawInput: { command: "ls" } },
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "done",
+          status: "completed",
+          content: [{ type: "content", content: { type: "text", text: "a.txt" } }],
+        },
+        { sessionUpdate: "tool_call", toolCallId: "running", kind: "execute", rawInput: { command: "sleep 9" } },
+        { sessionUpdate: "tool_call_update", toolCallId: "running", status: "in_progress" },
+      ],
+    });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+    const results = parts.filter((part) => part.type === "tool-result");
+
+    expect(results).toEqual([
+      { type: "tool-result", toolCallId: "done", toolName: "execute", result: "a.txt" },
+      {
+        type: "tool-result",
+        toolCallId: "running",
+        toolName: "execute",
+        result: { error: "turn ended before the tool completed" },
+        isError: true,
+      },
+    ]);
+    // The synthetic result lands before the finish part.
+    expect(parts.findIndex((part) => part === results[1])).toBe(parts.length - 2);
+    expect(finishOf(parts).finishReason).toEqual({ unified: "stop", raw: "end_turn" });
+  });
+});
+
+describe("DevinLanguageModel.doStream stream-start", () => {
+  it("emits stream-start first on a successful turn", async () => {
+    const client = scriptedClient({
+      stopReason: "end_turn",
+      updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } }],
+    });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(parts[0]).toEqual({ type: "stream-start", warnings: [] });
+    expect(parts.filter((part) => part.type === "stream-start")).toHaveLength(1);
+  });
+
+  it("emits stream-start first when acquiring fails", async () => {
+    const acquire = vi.fn(async () => {
+      throw new Error("pool exhausted");
+    });
+    const model = makeModel({ pool: { acquire } as unknown as SessionPool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "error", "finish"]);
+    expect(parts[0]).toEqual({ type: "stream-start", warnings: [] });
+  });
+
+  it("emits stream-start first when the request is refused before acquiring", async () => {
+    const model = makeModel({ pool: poolWith([leaseFor(scriptedClient({}))]).pool });
+
+    const parts = await collect(model, callOptions({ headers: { "x-opencode-cwd": "/tmp/work" } }));
+
+    expect(parts[0]).toEqual({ type: "stream-start", warnings: [] });
+  });
+
+  it("emits stream-start first on an already-aborted signal", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions({ abortSignal: controller.signal }));
+
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "finish"]);
+    expect(finishOf(parts).finishReason).toEqual({ unified: "other", raw: "aborted" });
+    expect(client.prompt).not.toHaveBeenCalled();
+  });
+
+  it("emits stream-start first when aborted mid-turn", async () => {
+    const controller = new AbortController();
+    const client = scriptedClient({ hang: true });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const { stream } = await model.doStream(callOptions({ abortSignal: controller.signal }));
+    await waitFor(() => client.prompt.mock.calls.length > 0);
+    controller.abort();
+    const reader = stream.getReader();
+    const parts: any[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+    }
+
+    expect(parts.map((part) => part.type)).toEqual(["stream-start", "finish"]);
+    expect(finishOf(parts).finishReason.raw).toBe("aborted");
   });
 });
 
@@ -974,7 +1137,7 @@ describe("DevinLanguageModel pool key", () => {
     const failed = await collect(model, options);
     await collect(model, options);
 
-    expect(failed.map((part) => part.type)).toEqual(["error", "finish"]);
+    expect(failed.map((part) => part.type)).toEqual(["stream-start", "error", "finish"]);
     expect(client.prompt.mock.calls[1]![1]).toEqual([
       { type: "text", text: "[client system context]\n\nbe nice" },
       { type: "text", text: "hi" },
