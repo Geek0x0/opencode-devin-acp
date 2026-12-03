@@ -14,6 +14,8 @@ const DEFAULT_PROCESS_MODEL: DevinSettings["processModel"] = "in-process";
 const DEFAULT_MODELS_TTL_MS = 86_400_000;
 const DEFAULT_MAX_PROCESSES = 8;
 const DEFAULT_IDLE_TTL_MS = 1_800_000;
+/** Node clamps timer delays above this to 1 ms (and warns). */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 const PERMISSION_MODES: readonly DevinSettings["permissionMode"][] = [
   "normal",
@@ -53,17 +55,19 @@ function booleanSetting(source: Record<string, unknown>, key: string, fallback: 
 
 function positiveNumberSetting(source: Record<string, unknown>, key: string, fallback: number): number {
   const value = source[key];
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(value, MAX_TIMER_DELAY_MS);
 }
 
 /**
- * `maxProcesses: 0` means "no explicit limit" and clamps to one process. Any
- * non-finite or negative value is treated as unset and falls back to the
- * default (spec §13.15 counts only active processes).
+ * Missing or non-numeric values fall back to the default. Finite values at or
+ * below zero, and non-finite numbers, clamp to one process; positive values
+ * are floored and clamped to at least one.
  */
 function maxProcessesSetting(source: Record<string, unknown>): number {
   const value = source["maxProcesses"];
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return DEFAULT_MAX_PROCESSES;
+  if (typeof value !== "number") return DEFAULT_MAX_PROCESSES;
+  if (!Number.isFinite(value) || value <= 0) return 1;
   return Math.max(1, Math.floor(value));
 }
 

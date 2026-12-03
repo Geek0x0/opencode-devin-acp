@@ -1,8 +1,8 @@
 import type { Plugin as OpenCodePlugin } from "@opencode/plugin";
 import { resolveDefaultModelID, resolveSettings } from "./config.js";
 import { loadCatalog } from "./models.js";
-import { createSdkHook, PROVIDER_ID, registerProvider } from "./register.js";
-import type { Catalog } from "./types.js";
+import { createSdkHook, defaultSettings, PROVIDER_ID, registerProvider } from "./register.js";
+import type { Catalog, DevinSettings } from "./types.js";
 
 const EMPTY_CATALOG: Catalog = { models: [], families: [] };
 
@@ -33,6 +33,8 @@ export type PluginDeps = {
   log?: (message: string) => void;
   /** Injected for tests; production defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
+  /** Injected for tests; production defaults to `registerProvider`. */
+  register?: typeof registerProvider;
 };
 
 /**
@@ -49,7 +51,14 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
     async setup(ctx: OpenCodePlugin.Context) {
       const log = deps.log ?? ((message: string) => console.warn(message));
       const env = deps.env ?? process.env;
-      const settings = resolveSettings(settingsFromOptions(ctx.options), env);
+      const register = deps.register ?? registerProvider;
+      let settings: DevinSettings;
+      try {
+        settings = resolveSettings(settingsFromOptions(ctx.options), env);
+      } catch (error) {
+        log(`[devin] settings resolution failed: ${errorMessage(error)}; using defaults`);
+        settings = defaultSettings();
+      }
       const defaultModelID = resolveDefaultModelID(env);
       const registrations: Array<{ dispose(): Promise<void> }> = [];
       let catalog: Catalog = EMPTY_CATALOG;
@@ -73,10 +82,8 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
 
         registrations.push(
           await ctx.provider.transform((editor) => {
-            // `providers.devin.models` is applied by opencode after plugin
-            // transforms, so no setup-time surface exposes those entries; the
-            // middle fallback level stays unused in production for now.
-            registerProvider(editor, catalog, settings, { log, defaultModelID });
+            // TODO(task-12): wire providers.devin.models once a setup-time surface exists.
+            register(editor, catalog, settings, { log, defaultModelID });
           }),
         );
         registrations.push(

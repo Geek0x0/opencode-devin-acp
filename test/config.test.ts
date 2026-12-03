@@ -85,12 +85,32 @@ describe("resolveSettings", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("processModel"));
   });
 
-  it("clamps maxProcesses 0 to 1 and non-finite or negative values to the default", () => {
+  it("uses the default maxProcesses for missing or non-numeric values", () => {
+    expect(resolveSettings(undefined, {}).maxProcesses).toBe(8);
+    expect(resolveSettings({ maxProcesses: "3" }, {}).maxProcesses).toBe(8);
+  });
+
+  it("clamps maxProcesses at or below zero and non-finite numbers to 1", () => {
     expect(resolveSettings({ maxProcesses: 0 }, {}).maxProcesses).toBe(1);
-    expect(resolveSettings({ maxProcesses: -3 }, {}).maxProcesses).toBe(8);
-    expect(resolveSettings({ maxProcesses: Number.NaN }, {}).maxProcesses).toBe(8);
-    expect(resolveSettings({ maxProcesses: Number.POSITIVE_INFINITY }, {}).maxProcesses).toBe(8);
+    expect(resolveSettings({ maxProcesses: -3 }, {}).maxProcesses).toBe(1);
+    expect(resolveSettings({ maxProcesses: Number.NaN }, {}).maxProcesses).toBe(1);
+    expect(resolveSettings({ maxProcesses: Number.POSITIVE_INFINITY }, {}).maxProcesses).toBe(1);
+    expect(resolveSettings({ maxProcesses: Number.NEGATIVE_INFINITY }, {}).maxProcesses).toBe(1);
     expect(resolveSettings({ maxProcesses: 2.9 }, {}).maxProcesses).toBe(2);
+  });
+
+  it("clamps TTLs to Node's maximum timer delay", () => {
+    const settings = resolveSettings({ modelsTTLms: 2_592_000_000, idleTTLms: 2_592_000_000 }, {});
+
+    expect(settings.modelsTTLms).toBe(2_147_483_647);
+    expect(settings.idleTTLms).toBe(2_147_483_647);
+  });
+
+  it("leaves TTLs below the maximum timer delay unchanged", () => {
+    const settings = resolveSettings({ modelsTTLms: 1_234, idleTTLms: 5_678 }, {});
+
+    expect(settings.modelsTTLms).toBe(1_234);
+    expect(settings.idleTTLms).toBe(5_678);
   });
 
   it("defaults invalid scalar types without throwing", () => {

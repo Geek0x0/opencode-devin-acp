@@ -1,10 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Plugin as OpenCodePlugin } from "@opencode/plugin";
+import { MAX_TIMER_DELAY_MS } from "../src/config.js";
 import Plugin, { createPlugin, Plugin as NamedPlugin } from "../src/index.js";
 
 const mocks = vi.hoisted(() => ({ loadCatalog: vi.fn() }));
 
 vi.mock("../src/models.js", () => ({ loadCatalog: mocks.loadCatalog }));
+
+beforeEach(() => {
+  mocks.loadCatalog.mockReset();
+});
 
 function fakeContext(options: Record<string, unknown> = {}) {
   const added: unknown[] = [];
@@ -112,6 +117,63 @@ describe("opencode-devin-plugin entrypoint", () => {
       expect.objectContaining({ binary: "/flat/devin", permissionMode: "smart" }),
     );
     await dispose?.();
+  });
+
+  it("passes the resolved settings to registerProvider", async () => {
+    mocks.loadCatalog.mockResolvedValue({ models: [], families: [] });
+    const { ctx } = fakeContext({ settings: { binary: "/opt/devin", maxProcesses: 2 } });
+    const register = vi.fn();
+    const plugin = createPlugin({ log: vi.fn(), env: {}, register });
+
+    const dispose = await plugin.setup(ctx);
+
+    expect(register).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ binary: "/opt/devin", maxProcesses: 2 }),
+      expect.objectContaining({ defaultModelID: "default" }),
+    );
+    await dispose?.();
+  });
+
+  it("falls back to defaults when the options object cannot be read", async () => {
+    mocks.loadCatalog.mockResolvedValue({ models: [], families: [] });
+    const options: Record<string, unknown> = {};
+    Object.defineProperty(options, "settings", {
+      get() {
+        throw new Error("options exploded");
+      },
+    });
+    const { ctx, added } = fakeContext(options);
+    const log = vi.fn();
+
+    const dispose = await testPlugin(log).setup(ctx);
+
+    expect(added).toHaveLength(1);
+    expect(log.mock.calls.some(([message]) => String(message).includes("settings resolution failed"))).toBe(true);
+    await dispose?.();
+  });
+
+  it("clamps a 30-day TTL and refreshes only at Node's maximum timer delay", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.loadCatalog.mockResolvedValue({ models: [], families: [] });
+      const { ctx } = fakeContext({ settings: { modelsTTLms: 2_592_000_000 } });
+      const plugin = createPlugin({ log: vi.fn(), env: {} });
+
+      const dispose = await plugin.setup(ctx);
+      expect(mocks.loadCatalog).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(MAX_TIMER_DELAY_MS - 1);
+      expect(mocks.loadCatalog).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mocks.loadCatalog).toHaveBeenCalledTimes(2);
+
+      await dispose?.();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not claim fallback models when the catalog load fails", async () => {
