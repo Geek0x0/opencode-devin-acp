@@ -461,6 +461,13 @@ export class DevinLanguageModel implements LanguageModelV3 {
     // One writer for the whole stream: a restart retry continues the same
     // block ids instead of reusing `text-0` after it was already ended.
     const turn = new TurnWriter(writer);
+    // The retry must reuse the exact same callbacks: no new permission
+    // handler, no new update sink.
+    const onUpdate = (update: AcpUpdate): void => turn.update(update);
+    let usage: AcpUsage | undefined;
+    const onUsage = (value: AcpUsage): void => {
+      usage = value;
+    };
     let attempt = 0;
 
     for (;;) {
@@ -473,7 +480,7 @@ export class DevinLanguageModel implements LanguageModelV3 {
         return;
       }
 
-      let usage: AcpUsage | undefined;
+      usage = undefined;
       let abortPromise: Promise<void> | undefined;
       let leaseReleased = false;
       const releaseLease = (): void => {
@@ -514,10 +521,8 @@ export class DevinLanguageModel implements LanguageModelV3 {
         const blocks = this.buildBlocks(options, firstTurn);
         const promptPromise = lease.client.prompt(lease.sessionId, blocks, {
           signal,
-          onUpdate: (update) => turn.update(update),
-          onUsage: (value) => {
-            usage = value;
-          },
+          onUpdate,
+          onUsage,
         });
 
         const stopReason = await raceAbort(promptPromise, signal);

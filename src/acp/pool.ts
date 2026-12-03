@@ -1,5 +1,6 @@
 import type { AcpClient } from "./client.js";
-import type { PoolKey } from "../types.js";
+import { AcpRpcError } from "./rpc.js";
+import { AcpFatalError, AcpRestartError, type PoolKey } from "../types.js";
 
 export type Lease = {
   readonly key: PoolKey;
@@ -20,7 +21,8 @@ const DISPOSE_TIMEOUT_MS = 3_000;
 type Entry = {
   readonly key: PoolKey;
   readonly mapKey: string;
-  readonly client: AcpClient;
+  /** Current process; replaced in place when a crashed entry is rebuilt. */
+  client: AcpClient;
   /** ACP session id; empty until `init()` + `session/new` resolve. */
   sessionId: string;
   /** Resolves once the client is initialized and the ACP session exists. */
@@ -44,6 +46,16 @@ type Entry = {
   timer: ReturnType<typeof setTimeout> | undefined;
   /** Task 9b: how many crash restarts this entry has consumed (0 or 1). */
   restartsUsed: number;
+  /**
+   * The current client died mid-turn. The entry slot stays in the map (so the
+   * restart budget survives), the dead client is closed, and the next acquire
+   * rebuilds the process/session before handing out a lease.
+   */
+  crashed: boolean;
+  /** The restart budget was spent and the process died again: never recreate. */
+  failed: boolean;
+  /** A crashed client that is being closed before its replacement is created. */
+  retired: { readonly client: AcpClient; readonly closing: Promise<void> } | undefined;
   invalidated: boolean;
   evicted: boolean;
   closed: boolean;
@@ -141,7 +153,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
  *   empties `liveCount`/`pendingCount` within 3000ms even if a `close()`
  *   rejects or never settles. Later acquires throw.
  *
- * `restartsUsed` is reserved for Task 9b's one-shot crash restart.
+ * `restartsUsed` is per entry, not per turn: a crash closes the dead client and
+ * marks the entry for a rebuild in the same slot, so the replacement process
+ * is on its last life. A crash on that last life (the replay attempt or an
+ * independent later turn) marks the key failed for the pool's lifetime; every
+ * later acquire throws `AcpFatalError` instead of spawning a third process.
+ * Cancellation (`AbortError` / an aborted signal) is never counted as a crash.
  */
 export class SessionPool {
   private readonly createClient: (key: PoolKey) => AcpClient;
@@ -162,6 +179,12 @@ export class SessionPool {
   private readonly pendingCloses = new Map<AcpClient, Promise<void>>();
   /** Per-key close barriers; see `blockKey`/`openDrain`. */
   private readonly drains = new Map<string, Promise<void>>();
+  /**
+   * Pool keys whose one restart was spent and whose process died again. The
+   * entry is closed and never recreated: a later acquire fails with
+   * `AcpFatalError` instead of looping through more processes.
+   */
+  private readonly failedKeys = new Set<string>();
   /** Serializes capacity decisions so evictions cannot race each other. */
   private capacityTail: Promise<void> = Promise.resolve();
   private useCounter = 0;
@@ -185,6 +208,7 @@ export class SessionPool {
 
     for (;;) {
       if (this.disposed) throw new Error("SessionPool is disposed");
+      if (this.failedKeys.has(mapKey)) throw new AcpFatalError();
 
       let entry = this.entries.get(mapKey);
       if (entry !== undefined && isUsable(entry)) {
@@ -212,6 +236,15 @@ export class SessionPool {
         if (this.disposed) throw new Error("SessionPool is disposed");
         // Invalidated or evicted while queued: start over with a fresh entry.
         if (!isUsable(entry) || this.entries.get(mapKey) !== entry) continue;
+
+        // The previous turn's process died: replace it in the same entry slot
+        // before handing out this lease. `rebuildEntry` keeps the restart
+        // budget (`restartsUsed`) that makes a second crash fatal.
+        if (entry.crashed) {
+          await this.rebuildEntry(entry);
+          if (this.disposed) throw new Error("SessionPool is disposed");
+          if (!isUsable(entry) || this.entries.get(mapKey) !== entry) continue;
+        }
 
         try {
           await entry.ready;
@@ -322,6 +355,7 @@ export class SessionPool {
       try {
         for (;;) {
           if (this.disposed) throw new Error("SessionPool is disposed");
+          if (this.failedKeys.has(mapKey)) throw new AcpFatalError();
 
           const blocked = this.drains.get(mapKey);
           if (blocked !== undefined) {
@@ -424,12 +458,17 @@ export class SessionPool {
       gates: new Set(),
       timer: undefined,
       restartsUsed: 0,
+      crashed: false,
+      failed: false,
+      retired: undefined,
       invalidated: false,
       evicted: false,
       closed: false,
       closing: undefined,
       drain: undefined,
     };
+
+    this.installCrashGuard(entry, client);
 
     const ready = (async () => {
       await client.init();
@@ -447,6 +486,117 @@ export class SessionPool {
     this.entries.set(mapKey, entry);
     this.live.add(entry);
     return entry;
+  }
+
+  /**
+   * Wraps `client.prompt` so a transport death is observed where it is
+   * actually visible: the in-flight prompt rejection. The pool owns the crash
+   * accounting; the caller only sees `AcpRestartError`/`AcpFatalError`.
+   */
+  private installCrashGuard(entry: Entry, client: AcpClient): void {
+    const prompt = client.prompt.bind(client);
+    client.prompt = (...args: Parameters<AcpClient["prompt"]>): ReturnType<AcpClient["prompt"]> =>
+      prompt(...args).catch((error: unknown) => {
+        throw this.promptFailure(entry, error, args[2]?.signal);
+      });
+  }
+
+  /**
+   * Classifies a rejected `session/prompt`. Cancellation and ordinary ACP
+   * errors are passed through untouched; a transport death spends the entry's
+   * single restart or, once spent, marks the key failed for good.
+   */
+  private promptFailure(entry: Entry, error: unknown, signal: AbortSignal | undefined): unknown {
+    if (isCancellation(error, signal)) return error;
+    if (!isTransportFailure(error)) return error;
+    // Teardown paths (abort/invalidate/evict/dispose) already own this entry;
+    // a transport error observed there is not a crash to restart.
+    if (entry.invalidated || entry.closed || entry.evicted || entry.crashed || entry.failed) return error;
+
+    if (entry.restartsUsed === 0) {
+      entry.restartsUsed = 1;
+      entry.crashed = true;
+      this.clearTimer(entry);
+      this.retireClient(entry);
+      return new AcpRestartError(undefined, { cause: error });
+    }
+
+    entry.failed = true;
+    this.failedKeys.add(entry.mapKey);
+    this.clearTimer(entry);
+    // No third process: the dead client is closed and the slot is detached.
+    void this.closeEntry(entry);
+    return new AcpFatalError(undefined, { cause: error });
+  }
+
+  /** Starts closing the crashed client exactly once. */
+  private retireClient(entry: Entry): void {
+    if (entry.retired !== undefined) return;
+    const client = entry.client;
+    const closing = (async () => {
+      try {
+        await client.close();
+      } catch {
+        // The replacement still needs to be created; close is best effort.
+      }
+    })();
+    entry.retired = { client, closing };
+  }
+
+  /**
+   * Replaces a crashed process in the same entry slot. The dead client is
+   * closed first (one live process per key), then a fresh client + ACP session
+   * is initialized. `restartsUsed` is deliberately not reset: the replacement
+   * is the entry's last life.
+   */
+  private async rebuildEntry(entry: Entry): Promise<void> {
+    const retired = entry.retired;
+    entry.retired = undefined;
+    if (retired !== undefined) {
+      // AcpClient.close() is internally bounded (graceful kill + SIGKILL).
+      await retired.closing;
+    }
+
+    const client = this.createClient(entry.key);
+    entry.client = client;
+    entry.sessionId = "";
+    this.installCrashGuard(entry, client);
+
+    const ready = (async () => {
+      await client.init();
+      const sessionId = await client.newSession();
+      if (typeof sessionId !== "string" || sessionId.length === 0) {
+        throw new Error("ACP session/new did not return a sessionId");
+      }
+      entry.sessionId = sessionId;
+    })();
+    entry.ready = ready;
+    // A queued acquire may time out while the rebuild is initializing.
+    void ready.catch(() => {});
+
+    try {
+      await ready;
+    } catch (error) {
+      // Keep the slot marked crashed so the next acquire retries the rebuild;
+      // never leave the failed replacement process running.
+      entry.crashed = true;
+      try {
+        await client.close();
+      } catch {
+        // Best effort; the slot stays crashed either way.
+      }
+      throw error;
+    }
+
+    if (this.disposed || entry.closed || this.entries.get(entry.mapKey) !== entry) {
+      try {
+        await client.close();
+      } catch {
+        // Disposal owns the accounting; the fresh process must not leak.
+      }
+      throw new Error("SessionPool is disposed");
+    }
+    entry.crashed = false;
   }
 
   private makeLease(entry: Entry, leaseGate: Gate): Lease {
@@ -472,6 +622,9 @@ export class SessionPool {
         // is shutting down must not schedule new work.
         if (entry.invalidated || entry.closed || this.disposed) return;
         if (this.entries.get(entry.mapKey) !== entry) return;
+        // A crashed entry is rebuilt by the next acquire; do not let the idle
+        // reaper close it first, or the one-restart budget would reset.
+        if (entry.crashed) return;
 
         this.touch(entry);
         this.scheduleIdle(entry);
@@ -649,7 +802,11 @@ export class SessionPool {
 
     const closing = (async () => {
       try {
-        await entry.client.close();
+        const retired = entry.retired;
+        // A crashed client is already being closed; awaiting the same promise
+        // keeps the close single-shot while still bounding this close.
+        if (retired !== undefined && retired.client === entry.client) await retired.closing;
+        else await entry.client.close();
       } catch {
         // A rejecting close must not leak the entry or fail its caller.
       } finally {
@@ -677,6 +834,23 @@ export class SessionPool {
 
 function isUsable(entry: Entry): boolean {
   return !entry.invalidated && !entry.evicted && !entry.closed;
+}
+
+/** A user cancel is not a crash, even if the transport also reports closed. */
+function isCancellation(error: unknown, signal: AbortSignal | undefined): boolean {
+  if (signal?.aborted === true) return true;
+  return error instanceof Error && error.name === "AbortError";
+}
+
+/**
+ * `AcpRpc` rejects pending requests with `-32003` when the child exits/closes
+ * and `-32002` when the transport is already closed/not writable. A request
+ * timeout (`-32001`) or a JSON-RPC error response means the process is alive.
+ */
+function isTransportFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error instanceof AcpRpcError) return error.code === -32003 || error.code === -32002;
+  return /transport (?:is )?closed|child (?:exited|closed|failed)|EPIPE|not writable/i.test(error.message);
 }
 
 function sanitizeTimeout(value: number | undefined, fallback: number): number {

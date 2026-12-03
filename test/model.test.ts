@@ -3,15 +3,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { DevinLanguageModel } from "../src/model.js";
 import type { Lease, SessionPool } from "../src/acp/pool.js";
-import type {
-  AcpRestartError,
+import {
   AcpFatalError,
-  AcpStopReason,
-  AcpUpdate,
-  AcpUsage,
-  DevinSettings,
-  ModelInfo,
-  PoolKey,
+  AcpRestartError,
+  type AcpStopReason,
+  type AcpUpdate,
+  type AcpUsage,
+  type DevinSettings,
+  type ModelInfo,
+  type PoolKey,
 } from "../src/types.js";
 
 const GOLDEN = new URL("./fixtures/golden/", import.meta.url);
@@ -158,11 +158,11 @@ function finishOf(parts: any[]): any {
 }
 
 function restartError(): AcpRestartError {
-  return Object.assign(new Error("restart budget spent"), { kind: "acp-restart" as const });
+  return new AcpRestartError("restart budget spent");
 }
 
 function fatalError(): AcpFatalError {
-  return Object.assign(new Error("fatal acp failure"), { kind: "acp-fatal" as const });
+  return new AcpFatalError("fatal acp failure");
 }
 
 describe("DevinLanguageModel.doGenerate", () => {

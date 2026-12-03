@@ -35,8 +35,31 @@ export type DevinSettings = {
   extraArgs: string[];
   cloud: boolean;
 };
-export type AcpFatalError = Error & { readonly kind: "acp-fatal" };
-export type AcpRestartError = Error & { readonly kind: "acp-restart" };
+/**
+ * Thrown for the turn whose ACP process died while its one-shot restart was
+ * still available. `model.ts` retries such a turn exactly once.
+ */
+export class AcpRestartError extends Error {
+  readonly kind = "acp-restart" as const;
+
+  constructor(message = "Devin ACP process crashed; restarting the turn", options?: ErrorOptions) {
+    super(message, options);
+    this.name = "AcpRestartError";
+  }
+}
+
+/**
+ * Thrown once an entry's single restart has already been spent. The entry is
+ * never recreated, so a later acquire for the same pool key fails the same way.
+ */
+export class AcpFatalError extends Error {
+  readonly kind = "acp-fatal" as const;
+
+  constructor(message = "Devin ACP process crashed again after its restart", options?: ErrorOptions) {
+    super(message, options);
+    this.name = "AcpFatalError";
+  }
+}
 
 /**
  * Locked catalog-entry type: one normalized model produced by `parseCatalog`
