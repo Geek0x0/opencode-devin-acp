@@ -16,7 +16,17 @@
  *   node --experimental-strip-types scripts/stage0-acp.ts capture --out /tmp/stage0-capture.json
  *   node --experimental-strip-types scripts/stage0-acp.ts timings --out /tmp/stage0-timings.json
  *   node --experimental-strip-types scripts/stage0-acp.ts reject  --out /tmp/stage0-reject.json
+ *   node --experimental-strip-types scripts/stage0-acp.ts plan    --out /tmp/stage0-plan.json
  *   node --experimental-strip-types scripts/stage0-acp.ts all     --out /tmp/stage0-all.json
+ *
+ * Timeouts: `STAGE0_TIMEOUT_MS` (default 180000) for normal requests,
+ * `STAGE0_PLAN_TIMEOUT_MS` (default 90000) for the plan-mode turn.
+ *
+ * Assertions: after writing the raw capture, the probe throws (non-zero exit) when a
+ * measured outcome the findings depend on is wrong: framing not newline, allow-path file
+ * missing, reject-path file present, reject follow-up turn not `end_turn`, process dead
+ * after the turn. Negative findings (`plan`/`agent_thought_chunk` emission) stay recorded
+ * booleans and are never asserted.
  *
  * Permission requests are always answered programmatically (allow_once or reject_once),
  * never interactively.
@@ -60,10 +70,12 @@ type PromptOutcome = {
 const CWD = process.env.STAGE0_ACP_CWD ?? "/tmp/stage0/acptest";
 const BIN = process.env.DEVIN_BIN ?? "devin";
 const REQUEST_TIMEOUT_MS = Number(process.env.STAGE0_TIMEOUT_MS ?? 180_000);
+const PLAN_TIMEOUT_MS = Number(process.env.STAGE0_PLAN_TIMEOUT_MS ?? 90_000);
 
 class AcpProbe {
   readonly label: string;
   private child: ChildProcessWithoutNullStreams;
+  private started: number;
   private buffer = "";
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void; method: string }>();
@@ -80,6 +92,7 @@ class AcpProbe {
   constructor(label: string, args: string[]) {
     this.label = label;
     const started = performance.now();
+    this.started = started;
     this.child = spawn(BIN, args, { cwd: CWD, stdio: ["pipe", "pipe", "pipe"] });
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk: string) => {
@@ -142,17 +155,17 @@ class AcpProbe {
   }
 
   private send(message: JsonRpcMessage) {
-    this.captured.push({ at: Date.now(), direction: "client->server", message });
+    this.captured.push({ at: Math.round(performance.now() - this.started), direction: "client->server", message });
     this.child.stdin.write(JSON.stringify(message) + "\n");
   }
 
-  request(method: string, params: any): Promise<any> {
+  request(method: string, params: any, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
     const id = this.nextId++;
     const promise = new Promise<any>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`${this.label}: ${method} timed out after ${REQUEST_TIMEOUT_MS}ms (stderr: ${this.stderrTail.slice(-800)})`));
-      }, REQUEST_TIMEOUT_MS);
+        reject(new Error(`${this.label}: ${method} timed out after ${timeoutMs}ms (stderr: ${this.stderrTail.slice(-800)})`));
+      }, timeoutMs);
       this.pending.set(id, {
         resolve: (value) => {
           clearTimeout(timer);
@@ -188,14 +201,14 @@ class AcpProbe {
     return this.request("session/set_config_option", { sessionId, configId, value });
   }
 
-  async prompt(sessionId: string, text: string, label = text.slice(0, 40)): Promise<PromptOutcome> {
+  async prompt(sessionId: string, text: string, label = text.slice(0, 40), timeoutMs = REQUEST_TIMEOUT_MS): Promise<PromptOutcome> {
     const startIndex = this.notifications.length;
     const permissionStart = this.captured.length;
     const started = performance.now();
     let stopReason: unknown;
     let error: unknown;
     try {
-      const result = await this.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+      const result = await this.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }, timeoutMs);
       stopReason = result?.stopReason;
     } catch (cause) {
       error = cause instanceof Error ? cause.message : cause;
@@ -280,6 +293,10 @@ async function capture(full: Record<string, any>) {
   const initMessage = probe.captured.find((entry) => entry.direction === "client->server" && entry.message.method === "initialize");
   const initResponse = probe.captured.find((entry) => entry.direction === "server->client" && entry.message.id === initMessage?.message.id);
   full.initialize = { request: initMessage?.message ?? null, response: initResponse?.message ?? null, result: initialize };
+  const firstServer = probe.captured.find((entry) => entry.direction === "server->client");
+  full.capture.firstServerMessage = firstServer
+    ? { atMs: firstServer.at, method: firstServer.message.method ?? null, hasId: firstServer.message.id !== undefined }
+    : null;
 
   const sessionStart = performance.now();
   const session = await probe.newSession();
@@ -363,6 +380,41 @@ async function capture(full: Record<string, any>) {
   full.capture.framing = probe.framing;
   full.capture.firstByteMs = Math.round(probe.firstByteMs);
   full.capture.exit = probe.exit ?? null;
+  return full;
+}
+
+async function planMode(full: Record<string, any>) {
+  const probe = new AcpProbe("plan", ["--process-model", "in-process", "--permission-mode", "normal", "acp"]);
+  await probe.initialize();
+  const session = await probe.newSession();
+  const sessionId = session.sessionId;
+  let setModeResult: unknown;
+  try {
+    setModeResult = await probe.setConfigOption(sessionId, "mode", "plan");
+  } catch (cause) {
+    setModeResult = { error: cause instanceof Error ? cause.message : String(cause) };
+  }
+  const result = await probe.prompt(
+    sessionId,
+    "Write a plan with three steps for adding a README to this project. Do not execute anything and do not modify files.",
+    "plan-only",
+    PLAN_TIMEOUT_MS,
+  );
+  full.planMode = {
+    framing: probe.framing,
+    setMode: setModeResult,
+    stopReason: result.stopReason ?? null,
+    durationMs: result.durationMs,
+    error: result.error ?? null,
+    updateTypes: result.updateTypes,
+    // Negative finding: recorded, deliberately not asserted.
+    emittedPlanUpdate: Boolean(result.updateTypes.plan),
+    emittedAgentThoughtChunk: Boolean(result.updateTypes.agent_thought_chunk),
+    updates: compact(result.updates, 20),
+  };
+  full.planMode.stderrTail = probe.stderr();
+  await probe.close();
+  full.planMode.exit = probe.exit ?? null;
   return full;
 }
 
@@ -466,6 +518,32 @@ async function reject(full: Record<string, any>) {
   return full;
 }
 
+function verify(full: Record<string, any>): string[] {
+  const failures: string[] = [];
+  const check = (ok: boolean, message: string) => {
+    if (!ok) failures.push(message);
+  };
+  const ran = (name: string) => full.mode === "all" || full.mode === name;
+
+  if (ran("capture")) {
+    check(full.capture?.framing === "newline", `ACP framing was ${full.capture?.framing}, expected newline-delimited JSON`);
+    check(full.sawPermissionRequest === true, "no session/request_permission observed for the out-of-cwd write");
+    check(full.writePrompt?.fileExists === true, "allow_once path did not create /tmp/stage0/stage0-allow.txt");
+    check(full.writePrompt?.stopReason === "end_turn", `allow turn stopReason was ${full.writePrompt?.stopReason}, expected end_turn`);
+  }
+  if (ran("reject")) {
+    check(
+      Array.isArray(full.permissionRequest?.options) && full.permissionRequest.options.some((option: any) => option.kind === "reject_once"),
+      "permission request had no reject_once option",
+    );
+    check(full.fileExistsAfterReject === false, "reject_once path created /tmp/stage0/stage0-reject.txt");
+    check(full.prompt?.stopReason === "end_turn", `reject turn stopReason was ${full.prompt?.stopReason}, expected end_turn`);
+    check(full.followUp?.stopReason === "end_turn", `reject follow-up stopReason was ${full.followUp?.stopReason}, expected end_turn`);
+    check(full.processAliveAfterTurn === true, "devin acp process exited before the reject turn and follow-up finished");
+  }
+  return failures;
+}
+
 async function main() {
   const mode = process.argv[2] ?? "all";
   const outIndex = process.argv.indexOf("--out");
@@ -474,9 +552,15 @@ async function main() {
   if (mode === "capture" || mode === "all") await capture(full);
   if (mode === "timings" || mode === "all") await timings(full);
   if (mode === "reject" || mode === "all") await reject(full);
+  if (mode === "plan" || mode === "all") await planMode(full);
   full.finishedAt = new Date().toISOString();
   console.log(JSON.stringify(full, null, 2));
   writeJson(out, full);
+  const failures = verify(full);
+  if (failures.length > 0) {
+    console.error(`stage0 assertions failed (${failures.length}):\n- ${failures.join("\n- ")}`);
+    process.exitCode = 1;
+  }
 }
 
 main().catch((error) => {
