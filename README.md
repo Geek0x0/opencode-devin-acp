@@ -74,8 +74,8 @@ this plugin is not that. Choose a plain model provider instead.
 This package ships only `dist/`, which is not in git, so build it first:
 
 ```sh
-git clone https://github.com/<you>/opencode-devin-plugin
-cd opencode-devin-plugin && npm ci && npm run build
+git clone https://github.com/Geek0x0/opencode-devin-acp
+cd opencode-devin-acp && npm ci && npm run build
 ```
 
 Then use that directory as the plugin `package` instead of the npm name.
