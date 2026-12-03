@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import type { Plugin as OpenCodePlugin } from "@opencode/plugin";
 import { MAX_TIMER_DELAY_MS } from "../src/config.js";
 import Plugin, { createPlugin, Plugin as NamedPlugin } from "../src/index.js";
@@ -14,24 +15,85 @@ beforeEach(() => {
 function fakeContext(options: Record<string, unknown> = {}) {
   const added: unknown[] = [];
   const disposals: Array<ReturnType<typeof vi.fn>> = [];
+  const sessionDisposals: Array<ReturnType<typeof vi.fn>> = [];
   const transform = vi.fn(async (callback: (editor: { add(input: unknown): void }) => void) => {
     callback({ add: (input) => added.push(input) });
     const dispose = vi.fn(async () => {});
     disposals.push(dispose);
     return { dispose };
   });
-  const hook = vi.fn(async () => {
+  const hook = vi.fn(
+    async (_name: string, _callback: (...args: any[]) => unknown, _options?: unknown) => {
+      const dispose = vi.fn(async () => {});
+      disposals.push(dispose);
+      return { dispose };
+    },
+  );
+  const sessionHook = vi.fn(async (_name: string, _callback?: unknown, _options?: unknown) => {
     const dispose = vi.fn(async () => {});
-    disposals.push(dispose);
+    sessionDisposals.push(dispose);
     return { dispose };
   });
+  const sessionGet = vi.fn(async ({ sessionID }: { sessionID: string }) => ({
+    id: sessionID,
+    location: { directory: "/tmp/work" },
+  }));
   const reload = vi.fn(async () => {});
-  const ctx = { options, provider: { transform, reload }, aisdk: { hook } } as unknown as OpenCodePlugin.Context;
-  return { ctx, added, disposals, transform, hook, reload };
+  const ctx = {
+    options,
+    provider: { transform, reload },
+    aisdk: { hook },
+    session: { hook: sessionHook, get: sessionGet },
+    permission: { assert: vi.fn(async () => {}) },
+  } as unknown as OpenCodePlugin.Context;
+  return {
+    ctx,
+    added,
+    disposals,
+    sessionDisposals,
+    transform,
+    hook,
+    sessionHook,
+    sessionGet,
+    reload,
+  };
 }
 
 function testPlugin(log = vi.fn()) {
   return createPlugin({ log, env: {} });
+}
+
+/**
+ * Minimal stdio child for the ACP transport. `pid` stays undefined so
+ * `AcpRpc.close()` returns without waiting on an exit event; nothing is ever
+ * written to or read from a real process.
+ */
+function fakeChild(): any {
+  const stdout = new EventEmitter() as any;
+  stdout.setEncoding = () => {};
+  const stderr = new EventEmitter() as any;
+  stderr.setEncoding = () => {};
+  const stdin = new EventEmitter() as any;
+  stdin.write = vi.fn(() => true);
+  stdin.end = vi.fn();
+
+  const child = new EventEmitter() as any;
+  child.stdout = stdout;
+  child.stderr = stderr;
+  child.stdin = stdin;
+  child.pid = undefined;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.kill = vi.fn();
+  return child;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 describe("opencode-devin-plugin entrypoint", () => {
@@ -201,5 +263,60 @@ describe("opencode-devin-plugin entrypoint", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("registers the four devin-scoped session hooks and disposes them", async () => {
+    mocks.loadCatalog.mockResolvedValue({ models: [], families: [] });
+    const { ctx, sessionHook, sessionDisposals } = fakeContext();
+
+    const dispose = await testPlugin().setup(ctx);
+
+    expect(sessionHook).toHaveBeenCalledTimes(4);
+    for (const call of sessionHook.mock.calls) {
+      expect(call[2]).toEqual({ providerID: "devin" });
+    }
+    expect(sessionDisposals).toHaveLength(4);
+
+    await dispose?.();
+    for (const disposeHook of sessionDisposals) expect(disposeHook).toHaveBeenCalledTimes(1);
+  });
+
+  it("spawns with the runtime permissionMode from the sdk hook event", async () => {
+    mocks.loadCatalog.mockResolvedValue({
+      models: [
+        {
+          modelID: "test-model",
+          name: "Test Model",
+          family: "test",
+          limit: { context: 1_000, output: 1_000 },
+          cost: { input: 0, output: 0, cache: { read: 0 } },
+        },
+      ],
+      families: ["test"],
+    });
+    const spawn = vi.fn(() => fakeChild());
+    const { ctx, hook } = fakeContext();
+    const dispose = await createPlugin({ log: vi.fn(), env: {}, spawn }).setup(ctx);
+
+    const sdkCall = hook.mock.calls.find((call) => call[0] === "sdk");
+    expect(sdkCall).toBeDefined();
+    const event: any = { package: "devin", options: { permissionMode: "smart" } };
+    sdkCall![1](event);
+
+    const model = event.sdk.languageModel("test-model");
+    const { stream } = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+    });
+
+    await waitFor(() => spawn.mock.calls.length > 0);
+    expect(spawn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        settings: expect.objectContaining({ permissionMode: "smart" }),
+        modelID: "test-model",
+      }),
+    );
+
+    await stream.cancel();
+    await dispose?.();
   });
 });
