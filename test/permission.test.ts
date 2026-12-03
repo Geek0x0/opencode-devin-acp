@@ -90,6 +90,18 @@ describe("toAssertInput", () => {
     ]);
   });
 
+  it("uses rawInput.file_path (measured Devin write shape) before the permissionRule directory", () => {
+    const req = makeRequest({
+      toolCall: {
+        toolCallId: "toolu_1",
+        rawInput: { file_path: "/tmp/stage0/x.txt", content: "hello" },
+        permissionRule: "Write(/tmp/stage0)",
+      },
+    });
+
+    expect(toAssertInput(req, { sessionID: "ses_1" }).resources).toEqual(["/tmp/stage0/x.txt"]);
+  });
+
   it("falls back to the path inside permissionRule", () => {
     const req = makeRequest({
       toolCall: { toolCallId: "toolu_1", permissionRule: "Write(/tmp/x)" },
@@ -186,6 +198,35 @@ describe("createPermissionHandler", () => {
     // The denial reason and the missing reject option are both logged.
     expect(log).toHaveBeenCalledTimes(2);
     expect(log.mock.calls[0]?.[0]).toContain("denied");
+  });
+
+  it("answers the offered option's id, not its kind", async () => {
+    const assert = vi.fn<PermissionAsserter["assert"]>(async () => {});
+    const handler = createPermissionHandler({ assert }, { sessionID: "ses_1", log: () => {} });
+
+    await expect(
+      handler(makeRequest({ options: [{ optionId: "opt-7", name: "Allow", kind: "allow_once" }, REJECT] })),
+    ).resolves.toEqual({ outcome: "selected", optionId: "opt-7" });
+  });
+
+  it("cancels and logs when request enrichment throws", async () => {
+    const assert = vi.fn<PermissionAsserter["assert"]>(async () => {});
+    const log = vi.fn();
+    const handler = createPermissionHandler({ assert }, { sessionID: "ses_1", log });
+    const rawInput = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error("bad raw input");
+        },
+      },
+    );
+
+    await expect(handler(makeRequest({ toolCall: { toolCallId: "toolu_1", rawInput } }))).resolves.toEqual({
+      outcome: "cancelled",
+    });
+    expect(assert).not.toHaveBeenCalled();
+    expect(log.mock.calls[0]?.[0]).toContain("bad raw input");
   });
 
   it("finds options by optionId when the kind is missing", async () => {

@@ -26,14 +26,14 @@ export type PermissionHandlerContext = {
 };
 
 /** ACP tool kinds that map onto opencode's built-in permission actions. */
-const KIND_ACTIONS: Record<string, string> = {
+const KIND_ACTIONS: Record<string, string | undefined> = {
   read: "read",
   edit: "edit",
   execute: "bash",
 };
 
 /** `permissionRule` verbs (Devin's `Write(...)`/`Exec(...)`/`Read(...)`). */
-const RULE_ACTIONS: Record<string, string> = {
+const RULE_ACTIONS: Record<string, string | undefined> = {
   write: "edit",
   edit: "edit",
   read: "read",
@@ -42,8 +42,8 @@ const RULE_ACTIONS: Record<string, string> = {
   bash: "bash",
 };
 
-/** rawInput keys carrying the resource, in priority order. */
-const RESOURCE_KEYS = ["path", "file", "dir", "command"] as const;
+/** rawInput keys carrying the resource, in priority order. Devin writes use `file_path`. */
+const RESOURCE_KEYS = ["path", "file_path", "file", "dir", "command"] as const;
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
@@ -99,7 +99,7 @@ function ruleResource(permissionRule: string | undefined): string[] {
 
 /**
  * Builds the `ctx.permission.assert` input for an ACP permission request.
- * Resources prefer the rawInput path/file/dir/command, then the path inside
+ * Resources prefer the rawInput path/file_path/file/dir/command, then the path inside
  * `permissionRule`, then the tool title, and finally the ACP session id.
  */
 export function toAssertInput(
@@ -171,7 +171,16 @@ export function createPermissionHandler(
       return { outcome: "cancelled" };
     }
 
-    const input = toAssertInput(req, ctx);
+    let input: ReturnType<typeof toAssertInput>;
+    try {
+      input = toAssertInput(req, ctx);
+    } catch (error) {
+      log(
+        `[devin] permission request ${req.toolCall.toolCallId} could not be mapped: ${errorMessage(error)}`,
+      );
+      return { outcome: "cancelled" };
+    }
+
     try {
       await permission.assert(input);
       return { outcome: "selected", optionId: allow.optionId };
