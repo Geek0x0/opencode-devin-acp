@@ -202,3 +202,126 @@ override.
 5. **Flat `ctx.options` fallback.** If a user puts an unrelated plugin option
    named `binary`, `sandbox`, etc. at the plugin-option root, it will be treated
    as a setting. Unknown keys are ignored; this only affects colliding names.
+
+---
+
+# Fix round 1
+
+Commit: `5258858` — `fix: clamp settings timers and guard setup resolution`
+
+## Controller ruling accepted
+
+The settings surface stays split and the existing structure is unchanged:
+
+- **Bootstrap (setup):** `plugins[].options.settings` via `settingsFromOptions`.
+- **Runtime (after first model call):** `providers.devin.settings` via the
+  `aisdk` hook's `input.options`, resolved by Task 7.
+
+Catalog loading was not moved into the hook, no unreadable-surface warning was
+added, and no new config keys were introduced. The earlier concern about
+`providers.devin.settings` being unreachable at setup is therefore resolved by
+design, not a defect.
+
+## Changes
+
+### Important 1 — `maxProcesses` clamp
+
+`src/config.ts` now implements the mandated rule:
+
+- missing or non-number → default `8`;
+- finite values `<= 0` and non-finite numbers (`NaN`, `±Infinity`) → `1`;
+- positive finite values → floored and clamped to at least `1`.
+
+Covering tests in `test/config.test.ts`:
+
+- `uses the default maxProcesses for missing or non-numeric values`
+- `clamps maxProcesses at or below zero and non-finite numbers to 1`
+
+The old test that codified `-3`/`NaN`/`Infinity` → `8` was replaced.
+
+### Important 2 — timer overflow
+
+`src/config.ts` exports `MAX_TIMER_DELAY_MS = 2_147_483_647` and
+`positiveNumberSetting` clamps both `modelsTTLms` and `idleTTLms` to it. A
+30-day value (`2_592_000_000`) now comes out as `2_147_483_647` instead of
+producing a 1 ms `setInterval` and `TimeoutOverflowWarning`.
+
+Covering tests:
+
+- `test/config.test.ts` — `clamps TTLs to Node's maximum timer delay`
+- `test/config.test.ts` — `leaves TTLs below the maximum timer delay unchanged`
+- `test/index.test.ts` — `clamps a 30-day TTL and refreshes only at Node's maximum timer delay`
+  (fake timers: no refresh at `MAX_TIMER_DELAY_MS - 1`, one refresh at
+  `MAX_TIMER_DELAY_MS`)
+
+### Important 3 — greppable fallback TODO
+
+`src/index.ts` now carries the explicit marker at the registration site:
+
+```ts
+// TODO(task-12): wire providers.devin.models once a setup-time surface exists.
+```
+
+### Minor — guarded settings resolution
+
+Settings resolution moved into a guarded block. If reading or resolving
+`ctx.options` throws, setup logs
+`[devin] settings resolution failed: <message>; using defaults`, falls back to
+`defaultSettings()`, and still registers the provider. Setup cannot throw from
+an odd or throwing options object.
+
+Covering test: `test/index.test.ts` —
+`falls back to defaults when the options object cannot be read`.
+
+### Missing assertion — settings reach `registerProvider`
+
+Added an injectable `register` dependency to `PluginDeps` (defaults to the real
+`registerProvider`; the locked `registerProvider` signature is unchanged).
+The new test captures the settings object passed to registration:
+
+- `test/index.test.ts` — `passes the resolved settings to registerProvider`
+
+It asserts `binary`/`maxProcesses` from plugin options and the
+`defaultModelID` dependency are present.
+
+## Verification (real output)
+
+```
+$ npx tsc --noEmit
+(no output, exit 0)
+
+$ npx vitest run
+ RUN  v3.2.7 /home/kshi/workspace/code/opencode-devin-plugin
+
+ ✓ test/config.test.ts (15 tests) 8ms
+ ✓ test/register.test.ts (9 tests) 9ms
+ ✓ test/index.test.ts (11 tests) 13ms
+ ✓ test/models.test.ts (13 tests) 43ms
+ ✓ test/acp/rpc.test.ts (12 tests) 543ms
+ ✓ test/acp/client.test.ts (23 tests) 1390ms
+   ✓ AcpClient.prompt > does not apply the transport's short request timeout to a prompt  347ms
+
+ Test Files  6 passed (6)
+      Tests  83 passed (83)
+   Start at  18:00:35
+   Duration  1.67s (transform 252ms, setup 0ms, collect 385ms, tests 2.00s, environment 1ms, prepare 499ms)
+```
+
+No stderr blocks and no `TimeoutOverflowWarning`; output is pristine.
+
+```
+$ npm run build
+> tsc -p tsconfig.build.json
+(exit 0)
+```
+
+## Remaining concerns
+
+1. `providers.devin.models` is still not reachable at setup; the middle
+   `fallbackModels` level stays unwired until the `TODO(task-12)` surface
+   exists.
+2. `DEVIN_MODEL` still has no field in locked `DevinSettings`; it continues to
+   override only the last-resort fallback model id via
+   `resolveDefaultModelID`.
+3. `resolveSettings` still calls `console.warn` for invalid enums (required by
+   the brief), while the setup path otherwise uses the injected logger.
