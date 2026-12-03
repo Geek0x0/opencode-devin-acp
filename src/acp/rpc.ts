@@ -297,10 +297,18 @@ export class AcpRpc {
       // response with neither `result` nor `error`; normalize to null.
       this.write({ jsonrpc: "2.0", id, result: result ?? null });
     } catch (err) {
+      // A handler can raise an `AcpRpcError` to choose the JSON-RPC code
+      // (e.g. the ACP client answers unsupported methods with -32601).
+      const code = err instanceof AcpRpcError ? err.code : -32603;
+      const data = err instanceof AcpRpcError ? err.data : undefined;
       this.write({
         jsonrpc: "2.0",
         id,
-        error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+        error: {
+          code,
+          message: err instanceof Error ? err.message : String(err),
+          ...(data !== undefined ? { data } : {}),
+        },
       });
     }
   }

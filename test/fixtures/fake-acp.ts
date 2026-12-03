@@ -31,6 +31,21 @@ type Ctx = {
 
 type CaseHandler = (params: Params, ctx: Ctx) => void | Promise<void>;
 
+type PromptStep =
+  | { type: "update"; update: Record<string, unknown> }
+  | { type: "notify"; method?: string; params?: unknown }
+  | { type: "permission"; params: Record<string, unknown> }
+  | { type: "delay"; ms: number };
+
+/**
+ * Scripted `session/prompt` behaviour for the ACP client tests: the test
+ * configures the steps up front, then the fake replays them while the client's
+ * `session/prompt` request is in flight.
+ */
+let promptScript: PromptStep[] = [];
+let promptStopReason = "end_turn";
+let nextSessionId = "session-1";
+
 const cases: Record<string, CaseHandler> = {
   initialize: (params, ctx) => {
     ctx.reply({
@@ -100,6 +115,84 @@ const cases: Record<string, CaseHandler> = {
     ctx.reply({ notifications: receivedNotifications });
   },
 
+  /** Returns every client request received so far. */
+  getRequests: (_params, ctx) => {
+    ctx.reply({ requests: receivedRequests });
+  },
+
+  /** Configures the scripted `session/prompt` response used by ACP client tests. */
+  configure: (params, ctx) => {
+    if (Array.isArray(params?.script)) promptScript = params.script as PromptStep[];
+    if (typeof params?.stopReason === "string") promptStopReason = params.stopReason;
+    if (typeof params?.sessionId === "string") nextSessionId = params.sessionId;
+    ctx.reply({ ok: true });
+  },
+
+  /** `session/new` for the ACP client tests. */
+  "session/new": (_params, ctx) => {
+    ctx.reply({
+      sessionId: nextSessionId,
+      modes: {
+        currentModeId: "accept-edits",
+        availableModes: [
+          { id: "accept-edits", name: "Code" },
+          { id: "smart", name: "Smart" },
+        ],
+      },
+      configOptions: [],
+    });
+  },
+
+  /** `session/set_config_option` for the ACP client tests. */
+  "session/set_config_option": (_params, ctx) => {
+    ctx.reply({ configOptions: [] });
+  },
+
+  /** Replays the configured script, then returns the configured stopReason. */
+  "session/prompt": async (params, ctx) => {
+    const sessionId = String(params?.sessionId ?? "");
+    for (const step of promptScript) {
+      if (step.type === "update") {
+        ctx.notify("session/update", { sessionId, update: step.update });
+      } else if (step.type === "notify") {
+        ctx.notify(step.method ?? "session/update", step.params);
+      } else if (step.type === "delay") {
+        await new Promise((resolve) => setTimeout(resolve, step.ms));
+      } else {
+        await ctx.request("session/request_permission", step.params);
+      }
+    }
+    ctx.reply({ stopReason: promptStopReason });
+  },
+
+  /** Asks the client to read a file and echoes its answer. */
+  askReadFile: async (params, ctx) => {
+    const method = typeof params?.method === "string" ? params.method : "fs/readTextFile";
+    const { method: _ignored, ...readParams } = params ?? {};
+    const answer = await ctx.request(method, readParams);
+    ctx.reply({ answer });
+  },
+
+  /** Asks the client to write a file; the client is expected to answer -32601. */
+  askWriteFile: async (params, ctx) => {
+    try {
+      const answer = await ctx.request("fs/writeTextFile", params ?? {});
+      ctx.reply({ answer });
+    } catch (err) {
+      ctx.reply({ code: (err as Error & { code?: number }).code });
+    }
+  },
+
+  /** Asks the client an unsupported method; the client is expected to answer -32601. */
+  askUnknown: async (_params, ctx) => {
+    try {
+      const answer = await ctx.request("session/unknown_method", {});
+      ctx.reply({ answer });
+    } catch (err) {
+      ctx.reply({ code: (err as Error & { code?: number }).code });
+    }
+  },
+
   /** Resolves when a client notification with `params.method` arrives. */
   waitForNotification: async (params, ctx) => {
     const method = String(params?.method ?? "");
@@ -116,10 +209,12 @@ const cases: Record<string, CaseHandler> = {
 };
 
 type Notification = { method: string; params: unknown };
+type RequestRecord = { method: string; params: unknown };
 
 let serverRequestId = 9000;
 const pendingServerRequests = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
 const receivedNotifications: Notification[] = [];
+const receivedRequests: RequestRecord[] = [];
 const notificationWaiters = new Set<{ method: string; resolve: (entry: Notification) => void }>();
 
 function recordNotification(method: string, params: unknown): void {
@@ -180,7 +275,9 @@ async function handleLine(line: string): Promise<void> {
     if (!pending) return;
     pendingServerRequests.delete(Number(message.id));
     if (Object.hasOwn(message, "error") && message.error) {
-      pending.reject(new Error(String(message.error.message ?? "client error")));
+      const err = new Error(String(message.error.message ?? "client error")) as Error & { code?: number };
+      err.code = message.error.code;
+      pending.reject(err);
     } else {
       pending.resolve(message.result);
     }
@@ -194,6 +291,8 @@ async function handleLine(line: string): Promise<void> {
   }
 
   if (typeof message.method !== "string" || !hasId) return;
+
+  receivedRequests.push({ method: message.method, params: message.params });
 
   const handler = cases[message.method];
   const ctx = makeCtx(message.id);
