@@ -17,8 +17,25 @@ const MAX_TRACKED_SESSIONS = 1024;
 const HEADER_SESSION = "x-opencode-session";
 const HEADER_AGENT = "x-opencode-agent";
 const HEADER_CWD = "x-opencode-cwd";
+const HEADER_KIND = "x-opencode-kind";
 
 const ABORTED = Symbol("aborted");
+
+/**
+ * ACP session ids that already received a prompt, per pool. opencode may build
+ * a fresh `DevinLanguageModel` per request, so this cannot live on the
+ * instance; ACP session ids are unique, so one set per pool is safe.
+ */
+const seenSessionsByPool = new WeakMap<SessionPool, Set<string>>();
+
+function seenSessionsFor(pool: SessionPool): Set<string> {
+  let seen = seenSessionsByPool.get(pool);
+  if (seen === undefined) {
+    seen = new Set<string>();
+    seenSessionsByPool.set(pool, seen);
+  }
+  return seen;
+}
 
 type ProviderOptionValues = { sessionID?: string; cwd?: string; agent?: string };
 
@@ -399,13 +416,14 @@ export class DevinLanguageModel implements LanguageModelV3 {
   readonly settings: DevinSettings;
 
   private readonly deps: DevinLanguageModelDeps;
-  /** ACP session ids whose one-off system block has already been sent. */
-  private readonly seenSessions = new Set<string>();
+  /** ACP session ids that already received a prompt (system block + history). */
+  private readonly seenSessions: Set<string>;
 
   constructor(deps: DevinLanguageModelDeps) {
     this.deps = deps;
     this.modelId = deps.modelInfo.modelID;
     this.settings = effectiveSettings(deps);
+    this.seenSessions = seenSessionsFor(deps.pool);
   }
 
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
@@ -452,7 +470,32 @@ export class DevinLanguageModel implements LanguageModelV3 {
     }
 
     const headers = normalizeHeaders(options.headers);
+    // Spec §14.C: only primary turns may run inside the user's ACP session.
+    // Title/compaction/generate requests are answered by session hooks; one
+    // that still reaches the model must not start a Devin agent turn.
+    const kind = headers[HEADER_KIND];
+    if (kind !== undefined && kind !== "primary") {
+      this.deps.log(`[devin] refusing a "${kind}" model request: only primary turns run through ACP`);
+      await writeIgnoringCancel(writer, {
+        type: "error",
+        error: new Error(`devin provider does not run "${kind}" requests through Devin`),
+      });
+      await writeIgnoringCancel(writer, finishPart("other", "error"));
+      return;
+    }
+
     const key = this.buildKey(headers, options.providerOptions);
+    if (key === undefined) {
+      this.deps.log("[devin] refusing a model request without an opencode session id");
+      await writeIgnoringCancel(writer, {
+        type: "error",
+        error: new Error(
+          "devin provider: missing opencode session id (x-opencode-session header); refusing to share an ACP session",
+        ),
+      });
+      await writeIgnoringCancel(writer, finishPart("other", "error"));
+      return;
+    }
     // One writer for the whole stream: a restart retry continues the same
     // block ids instead of reusing `text-0` after it was already ended.
     const turn = new TurnWriter(writer);
@@ -467,11 +510,30 @@ export class DevinLanguageModel implements LanguageModelV3 {
 
     for (;;) {
       let lease: Lease;
+      const acquiring = this.deps.pool.acquire(key);
       try {
-        lease = await this.deps.pool.acquire(key);
+        const acquired = await raceAbort(acquiring, signal);
+        if (acquired === ABORTED) {
+          // The pool keeps starting the process; hand the lease straight back
+          // so the entry is not held by a turn that no longer exists.
+          void acquiring.then(
+            (late) => late.release(),
+            () => {},
+          );
+          await writeIgnoringCancel(writer, finishPart("other", "aborted"));
+          return;
+        }
+        lease = acquired;
       } catch (error) {
         await writer.write({ type: "error", error });
         await writer.write(finishPart("other", "error"));
+        return;
+      }
+
+      if (signal.aborted) {
+        // Aborted between acquire settling and here: never send the prompt.
+        lease.release();
+        await writeIgnoringCancel(writer, finishPart("other", "aborted"));
         return;
       }
 
@@ -512,8 +574,8 @@ export class DevinLanguageModel implements LanguageModelV3 {
       signal.addEventListener("abort", onAbort, { once: true });
 
       try {
-        const firstTurn = this.markSession(lease.sessionId);
-        const blocks = this.buildBlocks(options, firstTurn);
+        const newSession = this.markSession(lease.sessionId);
+        const blocks = this.buildBlocks(options, newSession);
         const promptPromise = lease.client.prompt(lease.sessionId, blocks, {
           signal,
           onUpdate,
@@ -560,22 +622,37 @@ export class DevinLanguageModel implements LanguageModelV3 {
     }
   }
 
+  /**
+   * Returns `undefined` when no opencode session id is known: sharing one
+   * fallback ACP session across opencode sessions would leak context. The
+   * `process.cwd()` fallback only applies when `model.request` could not
+   * resolve the session directory (the hook logs that failure); every turn of
+   * that session then lands in the server's working directory.
+   */
   private buildKey(
     headers: Record<string, string>,
     providerOptions: unknown,
-  ): PoolKey {
+  ): PoolKey | undefined {
     const fallback = readProviderOptions(providerOptions);
+    const sessionID = headers[HEADER_SESSION] ?? fallback.sessionID;
+    if (sessionID === undefined) return undefined;
     const resolvedAgent = this.deps.resolveAgent(headers);
     const agent = resolvedAgent?.agent ?? headers[HEADER_AGENT] ?? fallback.agent;
     return {
-      sessionID: headers[HEADER_SESSION] ?? fallback.sessionID ?? "unknown",
+      sessionID,
       modelID: this.modelId,
       cwd: headers[HEADER_CWD] ?? fallback.cwd ?? process.cwd(),
       ...(agent !== undefined ? { agent } : {}),
     };
   }
 
-  private buildBlocks(options: LanguageModelV3CallOptions, firstTurn: boolean): unknown[] {
+  /**
+   * A new ACP session (first turn of a key, restart replay, after an abort or
+   * a key change) gets the system block plus the full folded history. A
+   * reused session already holds that context, so it only gets the messages
+   * after the last assistant/tool message: the new user input.
+   */
+  private buildBlocks(options: LanguageModelV3CallOptions, newSession: boolean): unknown[] {
     const system: string[] = [];
     const messages: Array<{ role: string; parts: any[] }> = [];
 
@@ -588,7 +665,8 @@ export class DevinLanguageModel implements LanguageModelV3 {
       messages.push({ role: message.role, parts: Array.isArray(content) ? content : [] });
     }
 
-    return toAcpPrompt({ system, messages, firstTurn });
+    if (newSession) return toAcpPrompt({ system, messages, firstTurn: true });
+    return toAcpPrompt({ system, messages: newTurnMessages(messages), firstTurn: false });
   }
 
   /** Returns true exactly once per ACP session, so the system block is sent first. */
@@ -606,6 +684,15 @@ export class DevinLanguageModel implements LanguageModelV3 {
   }
 }
 
+/** Messages after the last assistant or tool message (the new user input). */
+function newTurnMessages<T extends { role: string }>(messages: T[]): T[] {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const role = messages[index]!.role;
+    if (role === "assistant" || role === "tool") return messages.slice(index + 1);
+  }
+  return messages;
+}
+
 async function writeIgnoringCancel(
   writer: WritableStreamDefaultWriter<LanguageModelV3StreamPart>,
   part: LanguageModelV3StreamPart,
@@ -619,10 +706,17 @@ async function writeIgnoringCancel(
 
 async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T | typeof ABORTED> {
   if (!signal) return promise;
-  if (signal.aborted) return ABORTED;
+  if (signal.aborted) {
+    // Nobody awaits `promise` after an abort; observe its rejection here.
+    promise.catch(() => {});
+    return ABORTED;
+  }
 
   return new Promise<T | typeof ABORTED>((resolve, reject) => {
-    const onAbort = (): void => resolve(ABORTED);
+    const onAbort = (): void => {
+      promise.catch(() => {});
+      resolve(ABORTED);
+    };
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
       (value) => {

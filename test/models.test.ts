@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { loadCatalog, parseCatalog } from "../src/models.js";
+import { defaultCacheDir, loadCatalog, parseCatalog } from "../src/models.js";
 import type { Catalog, DevinSettings } from "../src/types.js";
 
 const FIXTURES = new URL("./fixtures/", import.meta.url);
@@ -211,5 +211,25 @@ describe("loadCatalog", () => {
     });
 
     expect(catalog).toEqual({ models: [], families: [] });
+  });
+
+  it("caches under $XDG_CACHE_HOME/opencode-devin, never the working directory", async () => {
+    const xdg = await tempDir();
+    const now = 1_700_000_000_000;
+
+    await loadCatalog(settings(), {
+      env: { XDG_CACHE_HOME: xdg },
+      now: () => now,
+      run: async () => JSON.stringify(fixture("devin-models-free.json")),
+    });
+
+    const cached = JSON.parse(await readFile(join(xdg, "opencode-devin", "models.json"), "utf8"));
+    expect(cached.fetchedAt).toBe(now);
+    expect(defaultCacheDir({ XDG_CACHE_HOME: xdg })).toBe(join(xdg, "opencode-devin"));
+  });
+
+  it("falls back to ~/.cache/opencode-devin without (or with a relative) XDG_CACHE_HOME", () => {
+    expect(defaultCacheDir({})).toBe(join(homedir(), ".cache", "opencode-devin"));
+    expect(defaultCacheDir({ XDG_CACHE_HOME: "relative" })).toBe(join(homedir(), ".cache", "opencode-devin"));
   });
 });

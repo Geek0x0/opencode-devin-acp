@@ -444,6 +444,147 @@ describe("DevinLanguageModel.doStream cancellation", () => {
   });
 });
 
+describe("DevinLanguageModel.doStream early abort", () => {
+  it("aborting while acquire is pending finishes promptly, never prompts, and releases the late lease", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const controller = new AbortController();
+      const client = {
+        prompt: vi.fn(async (_id: string, _blocks: unknown[], call: FakePromptOptions) => {
+          if (call.signal?.aborted) {
+            const error = new Error("aborted");
+            error.name = "AbortError";
+            throw error;
+          }
+          return "end_turn" as AcpStopReason;
+        }),
+        cancel: vi.fn(async () => {}),
+      };
+      const lease = leaseFor(client);
+      let resolveAcquire!: (lease: Lease) => void;
+      const acquire = vi.fn(
+        () =>
+          new Promise<Lease>((resolve) => {
+            resolveAcquire = resolve;
+          }),
+      );
+      const pool = { acquire, invalidateSession: vi.fn(async () => {}) } as unknown as SessionPool;
+      const model = makeModel({ pool });
+
+      const { stream } = await model.doStream(callOptions({ abortSignal: controller.signal }));
+      const reader = stream.getReader();
+      await waitFor(() => acquire.mock.calls.length > 0);
+      controller.abort();
+
+      const parts: any[] = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+      }
+      expect(finishOf(parts).finishReason).toEqual({ unified: "other", raw: "aborted" });
+
+      // The pool finishes starting the process after the turn is gone.
+      resolveAcquire(lease);
+      await waitFor(() => (lease.release as ReturnType<typeof vi.fn>).mock.calls.length > 0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(client.prompt).not.toHaveBeenCalled();
+      expect(lease.release).toHaveBeenCalledTimes(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("does not prompt when the signal aborts as acquire resolves", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const controller = new AbortController();
+      const client = scriptedClient({ stopReason: "end_turn" });
+      const lease = leaseFor(client);
+      const acquire = vi.fn(async () => {
+        // Abort lands in the same tick the lease is handed out.
+        controller.abort();
+        return lease;
+      });
+      const pool = { acquire, invalidateSession: vi.fn(async () => {}) } as unknown as SessionPool;
+      const model = makeModel({ pool });
+
+      const parts = await collect(model, callOptions({ abortSignal: controller.signal }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(finishOf(parts).finishReason.unified).toBe("other");
+      expect(client.prompt).not.toHaveBeenCalled();
+      expect(lease.release).toHaveBeenCalledTimes(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+});
+
+describe("DevinLanguageModel.doStream request guards", () => {
+  it.each(["title", "compaction", "generate"])(
+    "never acquires from the pool for a %s request",
+    async (kind) => {
+      const client = scriptedClient({ stopReason: "end_turn" });
+      const { pool, acquire } = poolWith([leaseFor(client)]);
+      const log = vi.fn();
+      const model = makeModel({ pool, log });
+
+      const parts = await collect(
+        model,
+        callOptions({
+          headers: { "x-opencode-session": "sess-1", "x-opencode-cwd": "/tmp/work", "x-opencode-kind": kind },
+        }),
+      );
+
+      expect(acquire).not.toHaveBeenCalled();
+      expect(client.prompt).not.toHaveBeenCalled();
+      expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining(kind));
+    },
+  );
+
+  it("runs a primary request through the pool", async () => {
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const { pool, acquire } = poolWith([leaseFor(client)]);
+    const model = makeModel({ pool });
+
+    await collect(
+      model,
+      callOptions({
+        headers: { "x-opencode-session": "sess-1", "x-opencode-cwd": "/tmp/work", "x-opencode-kind": "primary" },
+      }),
+    );
+
+    expect(acquire).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails the turn instead of sharing an ACP session when the session id is missing", async () => {
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const { pool, acquire } = poolWith([leaseFor(client)]);
+    const model = makeModel({ pool });
+
+    const parts = await collect(model, callOptions({ headers: { "x-opencode-cwd": "/tmp/work" } }));
+
+    expect(acquire).not.toHaveBeenCalled();
+    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
+    expect((parts[0].error as Error).message).toMatch(/missing opencode session id/);
+  });
+});
+
 describe("DevinLanguageModel.doStream failures", () => {
   it("emits an error part then finish other when acquiring a lease fails", async () => {
     const acquire = vi.fn(async () => {
@@ -489,6 +630,41 @@ describe("DevinLanguageModel.doStream failures", () => {
     expect(finishOf(parts).finishReason).toEqual({ unified: "stop", raw: "end_turn" });
     expect(firstLease.release).toHaveBeenCalledTimes(1);
     expect(secondLease.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("replays the full history into the rebuilt ACP session after a restart on a reused session", async () => {
+    let calls = 0;
+    const first = {
+      prompt: vi.fn(async (_id: string, _blocks: unknown[], _call: FakePromptOptions) => {
+        calls += 1;
+        if (calls === 2) throw restartError();
+        return "end_turn" as AcpStopReason;
+      }),
+      cancel: vi.fn(async () => {}),
+    };
+    const second = scriptedClient({ stopReason: "end_turn" });
+    const firstLease = leaseFor(first, "acp-reused");
+    const secondLease = leaseFor(second, "acp-rebuilt");
+    const { pool } = poolWith([firstLease, firstLease, secondLease]);
+    const model = makeModel({ pool });
+    const history = [
+      { role: "system", content: "be nice" },
+      { role: "user", content: [{ type: "text", text: "one" }] },
+      { role: "assistant", content: [{ type: "text", text: "answer" }] },
+      { role: "user", content: [{ type: "text", text: "two" }] },
+    ];
+
+    await collect(model, callOptions({ prompt: history.slice(0, 2) }));
+    const parts = await collect(model, callOptions({ prompt: history }));
+
+    expect(first.prompt.mock.calls[1]![1]).toEqual([{ type: "text", text: "two" }]);
+    expect(second.prompt.mock.calls[0]![1]).toEqual([
+      { type: "text", text: "[client system context]\n\nbe nice" },
+      { type: "text", text: "one" },
+      { type: "text", text: "answer" },
+      { type: "text", text: "two" },
+    ]);
+    expect(finishOf(parts).finishReason).toEqual({ unified: "stop", raw: "end_turn" });
   });
 
   it("emits error then finish other after a second AcpRestartError", async () => {
@@ -538,6 +714,86 @@ describe("DevinLanguageModel pool key", () => {
       { type: "text", text: "hi" },
     ]);
     expect(client.prompt.mock.calls[1]![1]).toEqual([{ type: "text", text: "hi" }]);
+  });
+
+  it("sends only the new user input on a reused ACP session", async () => {
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    await collect(
+      model,
+      callOptions({
+        prompt: [
+          { role: "system", content: "be nice" },
+          { role: "user", content: [{ type: "text", text: "turn one question" }] },
+        ],
+      }),
+    );
+    await collect(
+      model,
+      callOptions({
+        prompt: [
+          { role: "system", content: "be nice" },
+          { role: "user", content: [{ type: "text", text: "turn one question" }] },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "devin turn one answer" },
+              { type: "tool-call", toolCallId: "t1", toolName: "exec", input: { command: "ls" }, providerExecuted: true },
+              { type: "tool-result", toolCallId: "t1", toolName: "exec", output: { type: "text", value: "a.txt" } },
+            ],
+          },
+          { role: "user", content: [{ type: "text", text: "turn two question" }] },
+        ],
+      }),
+    );
+
+    expect(client.prompt.mock.calls[0]![1]).toEqual([
+      { type: "text", text: "[client system context]\n\nbe nice" },
+      { type: "text", text: "turn one question" },
+    ]);
+    const second = client.prompt.mock.calls[1]![1];
+    expect(second).toEqual([{ type: "text", text: "turn two question" }]);
+    const serialized = JSON.stringify(second);
+    expect(serialized).not.toContain("turn one question");
+    expect(serialized).not.toContain("devin turn one answer");
+    expect(serialized).not.toContain("[tool exec]");
+  });
+
+  it("shares first-turn state across model instances built for the same pool", async () => {
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const { pool } = poolWith([leaseFor(client)]);
+    const history = [
+      { role: "user", content: [{ type: "text", text: "one" }] },
+      { role: "assistant", content: [{ type: "text", text: "answer" }] },
+      { role: "user", content: [{ type: "text", text: "two" }] },
+    ];
+
+    await collect(makeModel({ pool }), callOptions({ prompt: history.slice(0, 1) }));
+    await collect(makeModel({ pool }), callOptions({ prompt: history }));
+
+    expect(client.prompt.mock.calls[1]![1]).toEqual([{ type: "text", text: "two" }]);
+  });
+
+  it("replays the full folded history into a new ACP session after a key change", async () => {
+    const first = scriptedClient({ stopReason: "end_turn" });
+    const second = scriptedClient({ stopReason: "end_turn" });
+    const { pool } = poolWith([leaseFor(first, "acp-a"), leaseFor(second, "acp-b")]);
+    const model = makeModel({ pool });
+    const history = [
+      { role: "user", content: [{ type: "text", text: "one" }] },
+      { role: "assistant", content: [{ type: "text", text: "answer" }] },
+      { role: "user", content: [{ type: "text", text: "two" }] },
+    ];
+
+    await collect(model, callOptions({ prompt: history.slice(0, 1) }));
+    await collect(model, callOptions({ prompt: history }));
+
+    expect(second.prompt.mock.calls[0]![1]).toEqual([
+      { type: "text", text: "one" },
+      { type: "text", text: "answer" },
+      { type: "text", text: "two" },
+    ]);
   });
 
   it("builds the key from x-opencode headers", async () => {

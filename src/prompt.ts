@@ -303,6 +303,106 @@ function collectToolResults(messages: Array<{ role: string; parts: any[] }>): Ma
   return results;
 }
 
+/** opencode `ToolResultValue` → the AI SDK tool output shape `toolResultText` reads. */
+function opencodeToolOutput(result: unknown): unknown {
+  const record = asRecord(result);
+  if (!record) return result;
+  switch (record.type) {
+    case "json":
+      return { type: "json", value: record.value };
+    case "text":
+      return { type: "text", value: record.value };
+    case "error":
+      return { type: "error-text", value: stringifyValue(record.value) };
+    case "content": {
+      const parts = Array.isArray(record.value) ? record.value : [];
+      return {
+        type: "content",
+        value: parts.map((entry: unknown) => {
+          const content = asRecord(entry);
+          if (content?.type === "file") return { type: "file-url", url: content.uri };
+          return entry;
+        }),
+      };
+    }
+    default:
+      return result;
+  }
+}
+
+/** opencode `MediaPart` → AI SDK file part, or `undefined` when it has no usable payload. */
+function opencodeMediaPart(part: Record<string, any>): Record<string, unknown> | undefined {
+  const media = asRecord(part.media);
+  const source = asRecord(media?.source);
+  if (!source) return undefined;
+  const mediaType =
+    nonEmptyString(media?.mediaType) ?? nonEmptyString(source.mediaType) ?? "application/octet-stream";
+  const filename = nonEmptyString(part.filename);
+  let data: unknown;
+  switch (source.type) {
+    case "bytes":
+    case "base64":
+      data = source.data;
+      break;
+    case "url":
+      data = source.url;
+      break;
+    // `ref` points at provider-side storage Devin cannot reach: dropped.
+    default:
+      return undefined;
+  }
+  if (data === undefined) return undefined;
+  return { type: "file", mediaType, data, ...(filename !== undefined ? { filename } : {}) };
+}
+
+/**
+ * Maps opencode `Message` parts (`tool-call {id,name,input}`,
+ * `tool-result {id,name,result}`, `media`) to the AI SDK part shapes
+ * `toAcpPrompt` consumes. Parts already in AI SDK shape pass through.
+ * Reasoning/compaction parts pass through and are skipped by `toAcpPrompt`.
+ */
+export function fromOpencodeMessages(
+  messages: ReadonlyArray<{ role: string; content: unknown }>,
+): Array<{ role: string; parts: any[] }> {
+  return messages.map((message) => {
+    const content = Array.isArray(message.content) ? message.content : [];
+    const parts: any[] = [];
+    for (const raw of content) {
+      const part = asRecord(raw);
+      if (!part) continue;
+      switch (part.type) {
+        case "tool-call":
+          parts.push(
+            part.toolCallId !== undefined
+              ? part
+              : { type: "tool-call", toolCallId: part.id, toolName: part.name, input: part.input },
+          );
+          break;
+        case "tool-result":
+          parts.push(
+            part.toolCallId !== undefined
+              ? part
+              : {
+                  type: "tool-result",
+                  toolCallId: part.id,
+                  toolName: part.name,
+                  output: opencodeToolOutput(part.result),
+                },
+          );
+          break;
+        case "media": {
+          const file = opencodeMediaPart(part);
+          if (file !== undefined) parts.push(file);
+          break;
+        }
+        default:
+          parts.push(part);
+      }
+    }
+    return { role: message.role, parts };
+  });
+}
+
 /**
  * Converts one opencode prompt (system parts + AI SDK v3 messages) into the
  * ACP `session/prompt` content blocks Devin accepts.

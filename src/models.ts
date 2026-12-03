@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import type { Catalog, DevinSettings, ModelInfo } from "./types.js";
 
@@ -19,6 +20,7 @@ type CachedCatalog = { fetchedAt: number; payload: unknown };
 /** Injected for tests; production callers use the one-argument form. */
 export type LoadCatalogDeps = {
   cacheDir?: string;
+  env?: NodeJS.ProcessEnv;
   now?: () => number;
   run?: (binary: string, args: string[]) => Promise<string>;
 };
@@ -156,12 +158,22 @@ async function writeCache(path: string, entry: CachedCatalog): Promise<void> {
 }
 
 /**
- * Load the Devin model catalog: a fresh `.cache/models.json` wins, otherwise
+ * `$XDG_CACHE_HOME/opencode-devin`, else `~/.cache/opencode-devin`. Never the
+ * opencode server's working directory, which is usually the user's project.
+ */
+export function defaultCacheDir(env: NodeJS.ProcessEnv = process.env): string {
+  const xdg = env.XDG_CACHE_HOME;
+  const base = xdg !== undefined && xdg.startsWith("/") ? xdg : join(homedir(), ".cache");
+  return join(base, "opencode-devin");
+}
+
+/**
+ * Load the Devin model catalog: a fresh `models.json` in the user cache dir wins, otherwise
  * `devin models list --format json` runs and its payload is cached. Any failure
  * falls back to the stale cache and then to an empty catalog; never throws.
  */
 export async function loadCatalog(settings: DevinSettings, deps: LoadCatalogDeps = {}): Promise<Catalog> {
-  const cacheDir = deps.cacheDir ?? join(process.cwd(), ".cache");
+  const cacheDir = deps.cacheDir ?? defaultCacheDir(deps.env);
   const cachePath = join(cacheDir, CACHE_FILE);
   const now = deps.now ?? Date.now;
   const ttlMs =

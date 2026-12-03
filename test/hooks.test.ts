@@ -270,6 +270,57 @@ describe("applySessionHooks", () => {
     expect(input.result).toEqual({ summary: "Summary: done" });
   });
 
+  it("sends opencode's compaction instructions and maps opencode-shaped tool and media parts", async () => {
+    const pool = fakePool({
+      updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sum" } }],
+    });
+    const { registered } = await setup({ directory: "/tmp/work", pool: pool.pool });
+    const input: any = {
+      sessionID: "ses-1",
+      agent: "build",
+      model: { id: "m1", providerID: "devin" },
+      system: [{ type: "text", text: "Summarize the conversation for a handoff." }],
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "look at this" },
+            {
+              type: "media",
+              filename: "shot.png",
+              media: { source: { type: "base64", data: "aGVsbG8=", mediaType: "image/png" }, mediaType: "image/png" },
+            },
+            { type: "media", media: { source: { type: "ref", provider: "x", id: "r1" }, mediaType: "image/png" } },
+          ],
+        },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", id: "call-1", name: "bash", input: { command: "ls -la" } }],
+        },
+        {
+          role: "tool",
+          content: [
+            { type: "tool-result", id: "call-1", name: "bash", result: { type: "text", value: "README.md" } },
+          ],
+        },
+      ],
+      options: {},
+      tools: {},
+    };
+
+    await hookFor(registered, "compaction").callback(input);
+
+    const blocks = pool.prompt.mock.calls[0]![1] as any[];
+    expect(blocks[0]).toEqual({ type: "text", text: "Summarize the conversation for a handoff." });
+    expect(blocks).toContainEqual({ type: "text", text: "look at this" });
+    // Inline media survives as an image block; a provider `ref` has no bytes Devin can read and is dropped.
+    expect(blocks).toContainEqual({ type: "image", mimeType: "image/png", data: "aGVsbG8=", uri: expect.any(String) });
+    expect(blocks.filter((block) => block.type === "image")).toHaveLength(1);
+    expect(blocks).toContainEqual({ type: "text", text: '[tool bash] {"command":"ls -la"} → README.md' });
+    expect(JSON.stringify(blocks)).not.toContain("[tool unknown]");
+    expect(input.result).toEqual({ summary: "sum" });
+  });
+
   it("leaves compaction to the host when no pool exists yet", async () => {
     const log = vi.fn();
     const { registered } = await setup({ log });

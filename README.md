@@ -38,7 +38,7 @@ this plugin is not that. Choose a plain model provider instead.
 
 ## Requirements
 
-- Node.js >= 20.
+- Node.js >= 20.3 (`AbortSignal.any`).
 - An opencode server using the `@opencode/plugin` 2.4.3 API (tested with
   opencode 2.4.3).
 - The `devin` CLI installed **on the same machine and user** as the opencode
@@ -146,8 +146,9 @@ not wired to this config key yet.
 ## Models
 
 The catalog comes from `devin models list --format json`, parsed into opencode
-models and cached in `.cache/models.json` under the opencode server's working
-directory. At stage 0 this was **791 variants over 56 families**. Missing
+models and cached in `$XDG_CACHE_HOME/opencode-devin/models.json` (default
+`~/.cache/opencode-devin/models.json`), never in your project. At stage 0 this
+was **791 variants over 56 families**. Missing
 `max_context_tokens` / `max_output_tokens` / `cost_summary` fields are defaulted
 (262,144 context, 32,768 output, zero cost) rather than dropping the model.
 
@@ -204,6 +205,13 @@ Changing `sessionMode` changes Devin's behavior, not opencode's coverage:
 - **The system prompt is text on the first turn only.** opencode's system
   prompt is prepended to the ACP session's first prompt. Devin may treat it as
   user text, and it is not re-sent on later turns of the same ACP session.
+- **Only new turns go to a live ACP session.** A new ACP session (first turn,
+  crash-restart replay, after an abort, or a new pool key) receives the full
+  folded history. A reused session already holds that context, so later turns
+  send only the messages after the last assistant/tool message. Requests whose
+  kind is not `primary` (title, compaction, generate) never run a Devin turn
+  from the model path, and a request without an opencode session id fails
+  instead of sharing an ACP session.
 - **Compaction can double up.** Devin may compact its own context while
   opencode also compacts; long sessions can degrade. The plugin routes
   opencode's compaction through the ACP session, but it cannot verify Devin's
@@ -255,7 +263,7 @@ required.
   server.
 - Auth errors: run `devin auth login` as the same user that runs opencode.
 - Empty model list: check `devin models list --format json` manually and inspect
-  `.cache/models.json`.
+  `~/.cache/opencode-devin/models.json` (or under `$XDG_CACHE_HOME`).
 - Child processes: every `devin acp` process is a child of the opencode server
   and is closed when the plugin unloads or the pool is disposed. If the server
   dies, the child's stdin closes and the ACP server exits.

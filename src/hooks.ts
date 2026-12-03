@@ -1,6 +1,6 @@
 import type { Plugin as OpenCodePlugin } from "@opencode/plugin";
 import type { SessionPool } from "./acp/pool.js";
-import { toAcpPrompt } from "./prompt.js";
+import { fromOpencodeMessages, toAcpPrompt } from "./prompt.js";
 import type { AcpUpdate } from "./types.js";
 
 /** Correlation headers read back by `DevinLanguageModel.buildKey` (lowercase). */
@@ -117,6 +117,7 @@ async function runCompaction(
     sessionID: string;
     agent?: string;
     model: { id: string };
+    system?: ReadonlyArray<unknown>;
     messages: ReadonlyArray<{ role: string; content: unknown }>;
   },
   deps: SessionHooksDeps,
@@ -151,16 +152,16 @@ async function runCompaction(
 
   const parts: string[] = [];
   try {
-    // The ACP session already holds the system prompt from the primary turns,
-    // so only the compaction body is sent.
+    // opencode's compaction instructions may live only in `input.system`; the
+    // ACP session's first-turn system block holds the primary prompt instead,
+    // so send them in front of the compaction body.
     const blocks = toAcpPrompt({
       system: [],
-      messages: input.messages.map((message) => ({
-        role: message.role,
-        parts: Array.isArray(message.content) ? (message.content as any[]) : [],
-      })),
+      messages: fromOpencodeMessages(input.messages),
       firstTurn: false,
     });
+    const instructions = systemText(input.system);
+    if (instructions !== undefined) blocks.unshift({ type: "text", text: instructions });
     await lease.client.prompt(lease.sessionId, blocks, {
       onUpdate: (update) => {
         if (update.sessionUpdate !== "agent_message_chunk") return;
@@ -176,6 +177,16 @@ async function runCompaction(
 
   const summary = parts.join("").trim();
   return summary.length > 0 ? summary : undefined;
+}
+
+/** Joined text of opencode `SystemPart`s (or plain strings); `undefined` when empty. */
+function systemText(system: ReadonlyArray<unknown> | undefined): string | undefined {
+  const parts: string[] = [];
+  for (const raw of system ?? []) {
+    const text = typeof raw === "string" ? raw : asRecord(raw)?.text;
+    if (typeof text === "string" && text.trim().length > 0) parts.push(text);
+  }
+  return parts.length > 0 ? parts.join("\n\n") : undefined;
 }
 
 /** `session.location.directory` (stage 0: `Session.Info` has no top-level directory). */
@@ -255,6 +266,7 @@ export function applySessionHooks(ctx: OpenCodePlugin.Context, deps: SessionHook
             sessionID: input.sessionID,
             agent: input.agent,
             model: input.model,
+            system: input.system,
             messages: input.messages,
           },
           deps,

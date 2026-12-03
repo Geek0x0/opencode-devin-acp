@@ -248,7 +248,7 @@ function sdkEvent(hook: ReturnType<typeof fakeContext>["hook"], options: Record<
 }
 
 /** Drives one language-model stream to completion. */
-async function runPrompt(model: any, headers: Record<string, string> = {}): Promise<void> {
+async function runPrompt(model: any, headers: Record<string, string> = { "x-opencode-session": "ses_test" }): Promise<void> {
   const { stream } = await model.doStream({
     prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
     headers,
@@ -470,6 +470,7 @@ describe("opencode-devin-plugin entrypoint", () => {
     const model = event.sdk.languageModel("test-model");
     const { stream } = await model.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      headers: { "x-opencode-session": "ses_test" },
     });
 
     await waitFor(() => spawn.mock.calls.length > 0);
