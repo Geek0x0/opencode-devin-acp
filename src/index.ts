@@ -1,5 +1,5 @@
 import type { Plugin as OpenCodePlugin } from "@opencode/plugin";
-import { AcpClient } from "./acp/client.js";
+import { AcpClient, createReadFileHandler } from "./acp/client.js";
 import { SessionPool } from "./acp/pool.js";
 import { AcpRpc } from "./acp/rpc.js";
 import { spawnDevin } from "./acp/spawn.js";
@@ -168,6 +168,9 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
                 log,
               }),
             );
+            // Every pool client (including crash rebuilds) serves ACP fs reads
+            // through node fs; the client has no default reader.
+            client.setReadFileHandler(createReadFileHandler());
             rpc.start();
             return client;
           },

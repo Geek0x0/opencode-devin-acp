@@ -251,15 +251,11 @@ describe("AcpClient inbound requests", () => {
     expect(result.answer).toEqual({ content: "content of /tmp/example.txt" });
   });
 
-  it("defaults to readFile(path, utf8) and applies the line/limit range", async () => {
-    const { rpc, client } = createClient();
+  it("rejects fs/readTextFile when no read handler was installed", async () => {
+    const { rpc } = createClient();
     const path = await tempFile("l1\nl2\nl3\nl4\n");
 
-    const full = await rpc.request<{ answer: { content: string } }>("askReadFile", { path });
-    const ranged = await rpc.request<{ answer: { content: string } }>("askReadFile", { path, line: 2, limit: 2 });
-
-    expect(full.answer.content).toBe("l1\nl2\nl3\nl4\n");
-    expect(ranged.answer.content).toBe("l2\nl3");
+    await expect(rpc.request("askReadFile", { path })).rejects.toMatchObject({ code: -32603 });
   });
 
   it("routes the ACP snake_case fs/read_text_file spelling as well", async () => {

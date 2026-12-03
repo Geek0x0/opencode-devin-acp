@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { AcpRpcError, type AcpRpc } from "./rpc.js";
 import type {
   AcpStopReason,
@@ -40,6 +41,26 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 function positiveInteger(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 1) return undefined;
   return Math.floor(value);
+}
+
+/**
+ * ACP `fs/readTextFile` reader.
+ *
+ * Deliberately uses node `fs` with no path containment guard: an ACP read is
+ * equivalent to opencode's own read permission (spec §7.8 / §13.13). Relative
+ * paths resolve against the process cwd. Missing or unreadable paths reject
+ * with an `AcpRpcError`, so the transport answers a JSON-RPC error instead of
+ * letting a bare fs exception escape.
+ */
+export function createReadFileHandler(): (path: string) => Promise<string> {
+  return async (path) => {
+    try {
+      return await readFile(resolve(path), "utf8");
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new AcpRpcError(`fs/readTextFile failed for ${path}: ${detail}`, -32603);
+    }
+  };
 }
 
 /**
@@ -311,7 +332,11 @@ export class AcpClient {
       throw new AcpRpcError("fs/readTextFile requires a string path", -32602);
     }
 
-    let content = this.readFileHandler ? await this.readFileHandler(path) : await readFile(path, "utf8");
+    const handler = this.readFileHandler;
+    if (!handler) {
+      throw new AcpRpcError("fs/readTextFile is not available: no read handler installed", -32603);
+    }
+    let content = await handler(path);
 
     const line = positiveInteger(record?.line);
     const limit = positiveInteger(record?.limit);
