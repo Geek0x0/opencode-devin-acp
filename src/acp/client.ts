@@ -73,6 +73,8 @@ function toStopReason(value: unknown): AcpStopReason {
 export class AcpClient {
   private readonly rpc: AcpRpc;
   private readonly cwd: string;
+  /** Mode applied to every session this client creates; explicit `newSession({mode})` wins. */
+  private readonly sessionMode: DevinSettings["sessionMode"] | undefined;
 
   private permissionHandler: ((request: PermissionRequest) => Promise<PermissionOutcome>) | null = null;
   private readFileHandler: ((path: string) => Promise<string>) | null = null;
@@ -82,9 +84,10 @@ export class AcpClient {
   /** `sessionId -> toolCallId -> tool_call` enrichment data. */
   private readonly toolCalls = new Map<string, Map<string, ToolCallInfo>>();
 
-  constructor(rpc: AcpRpc, cfg: { cwd: string }) {
+  constructor(rpc: AcpRpc, cfg: { cwd: string; sessionMode?: DevinSettings["sessionMode"] }) {
     this.rpc = rpc;
     this.cwd = cfg.cwd;
+    this.sessionMode = cfg.sessionMode;
     rpc.onNotification((method, params) => this.handleNotification(method, params));
     rpc.onRequest((method, params) => this.handleInboundRequest(method, params));
   }
@@ -111,7 +114,7 @@ export class AcpClient {
       throw new Error("ACP session/new did not return a sessionId");
     }
 
-    const mode = opts?.mode;
+    const mode = opts?.mode ?? this.sessionMode;
     if (mode !== undefined && mode !== DEFAULT_SESSION_MODE) {
       await this.rpc.request("session/set_config_option", { sessionId, configId: "mode", value: mode });
     }

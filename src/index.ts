@@ -23,12 +23,13 @@ const DEFAULT_MODEL_INFO: ModelInfo = {
 };
 
 /**
- * Settings that change how a child process is spawned. The pool is built once
- * (R32), so a later `sdk` hook resolution that differs on one of these is
- * ignored: one pool keeps the `maxProcesses` bound instead of spawning a
- * second set of processes for another settings signature.
+ * Settings the pool captures when it is created (R32): the CLI flags and
+ * environment a child process is spawned with, plus the ACP session mode a
+ * client applies after `session/new`. A later `sdk` hook resolution that
+ * differs on one of these is ignored: one pool keeps the `maxProcesses` bound
+ * instead of spawning a second set of processes for another settings signature.
  */
-const SPAWN_SETTING_KEYS = [
+const POOL_SETTING_KEYS = [
   "binary",
   "permissionMode",
   "sessionMode",
@@ -126,7 +127,7 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
         if (pool !== undefined) {
           const previous = poolSettings;
           if (!poolSettingsWarned && previous !== undefined) {
-            const changed = SPAWN_SETTING_KEYS.filter((key) => !sameSetting(previous, runtime, key));
+            const changed = POOL_SETTING_KEYS.filter((key) => !sameSetting(previous, runtime, key));
             if (changed.length > 0) {
               poolSettingsWarned = true;
               log(
@@ -138,7 +139,7 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
         }
 
         // Capture the resolution that created the pool: every client it spawns
-        // must use the same binary and CLI flags.
+        // must use the same binary, CLI flags and ACP session mode.
         const spawnSettings = runtime;
         poolSettings = spawnSettings;
         pool = new SessionPool({
@@ -156,7 +157,10 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
             });
             // Construct the client before starting the transport so its
             // notification/request handlers are attached to the first line.
-            const client = new AcpClient(rpc, { cwd: key.cwd });
+            const client = new AcpClient(rpc, {
+              cwd: key.cwd,
+              sessionMode: spawnSettings.sessionMode,
+            });
             client.setPermissionHandler(
               createPermissionHandler(ctx.permission, {
                 sessionID: key.sessionID,
