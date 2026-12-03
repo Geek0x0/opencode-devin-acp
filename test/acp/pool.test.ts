@@ -74,9 +74,11 @@ function makePool(opts: {
 }
 
 afterEach(async () => {
+  // Restore real timers first so dispose's bounded close can settle even if a
+  // test left fake timers installed.
+  vi.useRealTimers();
   await Promise.all(pools.map((pool) => pool.dispose()));
   pools.length = 0;
-  vi.useRealTimers();
 });
 
 describe("SessionPool.acquire", () => {
@@ -172,6 +174,103 @@ describe("SessionPool LRU eviction", () => {
   });
 });
 
+describe("SessionPool capacity", () => {
+  it("does not close a busy evicted entry before its turn ends", async () => {
+    const { createClient, clients } = fakeFactory();
+    const pool = makePool({ createClient, maxProcesses: 1 });
+
+    const a = await pool.acquire(key("sess-1", "a"));
+    const bPending = pool.acquire(key("sess-1", "b"));
+    await flushMicrotasks();
+
+    // A is the only entry and it is busy: eviction must not kill it early.
+    expect(clients[0]!.close).not.toHaveBeenCalled();
+
+    a.release();
+    const b = await bPending;
+    expect(clients[0]!.close).toHaveBeenCalledTimes(1);
+    expect(b.client).not.toBe(a.client);
+    b.release();
+  });
+
+  it("never runs two processes for one key while the evicted one is still live", async () => {
+    const { createClient, clients } = fakeFactory();
+    const pool = makePool({ createClient, maxProcesses: 1 });
+
+    const a = await pool.acquire(key("sess-1", "a"));
+    let b: Lease | undefined;
+    const bPending = pool.acquire(key("sess-1", "b")).then((lease) => {
+      b = lease;
+      return lease;
+    });
+    // Let B's capacity planner mark A evicted before A is requested again.
+    await flushMicrotasks();
+    let aAgain: Lease | undefined;
+    const aAgainPending = pool.acquire(key("sess-1", "a")).then((lease) => {
+      aAgain = lease;
+      return lease;
+    });
+
+    await flushMicrotasks();
+    expect(createClient).toHaveBeenCalledTimes(1);
+    expect(b).toBeUndefined();
+    expect(aAgain).toBeUndefined();
+
+    a.release();
+    const leaseB = await bPending;
+    expect(createClient).toHaveBeenCalledTimes(2);
+    expect(leaseB.client).not.toBe(a.client);
+
+    // The second A must not spawn while B owns the only capacity slot.
+    await flushMicrotasks();
+    expect(aAgain).toBeUndefined();
+    expect(createClient).toHaveBeenCalledTimes(2);
+
+    leaseB.release();
+    const leaseA2 = await aAgainPending;
+    expect(createClient).toHaveBeenCalledTimes(3);
+    expect(leaseA2.client).not.toBe(a.client);
+    expect(clients[0]!.close).toHaveBeenCalledTimes(1);
+    leaseA2.release();
+  });
+
+  it("rejects with a capacity error instead of overshooting maxProcesses", async () => {
+    const { createClient, clients } = fakeFactory();
+    const pool = makePool({ createClient, maxProcesses: 2, acquireTimeoutMs: 20 });
+
+    const a = await pool.acquire(key("sess-1", "a"));
+    const b = await pool.acquire(key("sess-1", "b"));
+
+    await expect(pool.acquire(key("sess-1", "c"))).rejects.toThrow(/at capacity/);
+    expect(createClient).toHaveBeenCalledTimes(2);
+
+    b.release();
+    const c = await pool.acquire(key("sess-1", "c"));
+    expect(createClient).toHaveBeenCalledTimes(3);
+    expect(clients[1]!.close).toHaveBeenCalledTimes(1);
+    a.release();
+    c.release();
+  });
+
+  it("still creates the replacement when an evicted client's close rejects", async () => {
+    const { createClient, clients } = fakeFactory({
+      close: async (index) => {
+        if (index === 0) throw new Error("close failed");
+      },
+    });
+    const pool = makePool({ createClient, maxProcesses: 1 });
+
+    const a = await pool.acquire(key("sess-1", "a"));
+    a.release();
+    const b = await pool.acquire(key("sess-1", "b"));
+
+    expect(clients[0]!.close).toHaveBeenCalledTimes(1);
+    expect(b.client).toBe(clients[1]);
+    expect(pool.liveCount).toBe(1);
+    b.release();
+  });
+});
+
 describe("SessionPool idle TTL", () => {
   it("closes and removes an entry after idleTTLms", async () => {
     vi.useFakeTimers();
@@ -216,6 +315,29 @@ describe("SessionPool idle TTL", () => {
     expect(clients[0]!.close).toHaveBeenCalledTimes(1);
     expect(pool.liveCount).toBe(0);
   });
+  it("does not close an entry whose idle timer fires during a new turn", async () => {
+    vi.useFakeTimers();
+    const { createClient, clients } = fakeFactory();
+    const pool = makePool({ createClient, idleTTLms: 1_000 });
+
+    const first = await pool.acquire(key());
+    first.release();
+    await vi.advanceTimersByTimeAsync(500);
+
+    // Re-acquire before the TTL fires: the timer must be cleared and the entry
+    // must survive the original deadline while the turn is in flight.
+    const second = await pool.acquire(key());
+    expect(second.client).toBe(first.client);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(clients[0]!.close).not.toHaveBeenCalled();
+    expect(pool.liveCount).toBe(1);
+
+    second.release();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    expect(clients[0]!.close).toHaveBeenCalledTimes(1);
+    expect(pool.liveCount).toBe(0);
+  });
 });
 
 describe("SessionPool.invalidateSession", () => {
@@ -250,6 +372,28 @@ describe("SessionPool.invalidateSession", () => {
     const fresh = await pool.acquire(key("sess-1", "a"));
     expect(fresh.client).not.toBe(inFlight.client);
     expect(fresh.sessionId).not.toBe(inFlight.sessionId);
+    fresh.release();
+  });
+
+  it("does not let an acquire racing invalidate spawn a second process", async () => {
+    const { createClient, clients } = fakeFactory();
+    const pool = makePool({ createClient });
+
+    const holder = await pool.acquire(key("sess-1", "a"));
+    const invalidated = pool.invalidateSession("sess-1");
+    const raced = pool.acquire(key("sess-1", "a"));
+    await flushMicrotasks();
+
+    // The old process is still live: the racing acquire must wait.
+    expect(createClient).toHaveBeenCalledTimes(1);
+    expect(clients[0]!.close).not.toHaveBeenCalled();
+
+    holder.release();
+    await invalidated;
+    const fresh = await raced;
+    expect(createClient).toHaveBeenCalledTimes(2);
+    expect(fresh.client).not.toBe(holder.client);
+    expect(clients[0]!.close).toHaveBeenCalledTimes(1);
     fresh.release();
   });
 
@@ -362,8 +506,11 @@ describe("SessionPool.dispose", () => {
   });
 
   it("does not leak when acquires race dispose", async () => {
-    const { createClient } = fakeFactory();
+    const { createClient, clients } = fakeFactory();
     const pool = makePool({ createClient, maxProcesses: 8 });
+
+    const held = await pool.acquire(key("held"));
+    held.release();
 
     const leases: Lease[] = [];
     const acquisitions = Array.from({ length: 6 }, async (_, index): Promise<Lease | Error> => {
@@ -380,9 +527,13 @@ describe("SessionPool.dispose", () => {
     const results = await Promise.all(acquisitions);
     await disposed;
 
-    for (const result of results) {
-      expect(result instanceof Error || "client" in result).toBe(true);
-    }
+    // Every racing acquire must fail because the pool is already disposing.
+    expect(results.every((result) => result instanceof Error && /disposed/.test(result.message))).toBe(true);
+    // No process may be created without being tracked, and every created
+    // client must be closed exactly once.
+    expect(vi.mocked(createClient).mock.calls.length).toBe(clients.length);
+    expect(clients.length).toBeGreaterThanOrEqual(1);
+    expect(clients.every((client) => client.close.mock.calls.length === 1)).toBe(true);
     for (const lease of leases) lease.release();
 
     expect(pool.liveCount).toBe(0);

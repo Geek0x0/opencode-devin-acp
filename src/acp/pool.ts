@@ -10,6 +10,8 @@ export type Lease = {
 
 /** Spec §13.15: a second turn on the same key waits at most 30s. */
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000;
+/** Spec §8 default; used when `idleTTLms` is not a finite number. */
+const DEFAULT_IDLE_TTL_MS = 1_800_000;
 /** R27: invalidation must never block a turn unboundedly. */
 const INVALIDATE_TIMEOUT_MS = 3_000;
 /** `dispose()` must empty the pool even if a transport's close hangs. */
@@ -35,7 +37,7 @@ type Entry = {
   active: number;
   /** Acquires currently initializing or queued on this entry. */
   pending: number;
-  /** Resolved when `active` drops to zero (used by invalidate). */
+  /** Resolved when `active` and `pending` both drop to zero, or on close. */
   idleWaiters: Array<() => void>;
   /** Gates held by the current lease and every queued acquire. */
   gates: Set<Gate>;
@@ -46,6 +48,12 @@ type Entry = {
   evicted: boolean;
   closed: boolean;
   closing: Promise<void> | undefined;
+  /**
+   * Registered before an entry leaves the lookup map, resolved once
+   * `client.close()` settles. A same-key acquire waits on it, so one pool key
+   * never owns two live processes (even while the old one is closing).
+   */
+  drain: Gate | undefined;
 };
 
 type Gate = { readonly promise: Promise<void>; open(): void };
@@ -66,7 +74,8 @@ function poolKeyString(key: PoolKey): string {
 
 /**
  * Rejects with `onTimeout()` after `ms`; never leaves the timer referenced.
- * `ms <= 0` (or non-finite) disables the bound.
+ * Non-finite values disable the bound (used by capacity waits that already
+ * carry their own outer bound).
  */
 function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error): Promise<T> {
   if (!Number.isFinite(ms) || ms <= 0) return promise;
@@ -90,26 +99,37 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
  * One `devin acp` process plus its ACP session, shared by every turn with the
  * same `PoolKey` (`sessionID + modelID + cwd + agent`).
  *
+ * Invariant: **one pool key owns at most one live process.** An entry stays in
+ * the lookup map until its `closeEntry()` starts, and every close registers a
+ * per-key drain that a same-key acquire must await before creating a new entry.
+ * Evicted/invalidated entries are therefore never replaced while their client
+ * is still alive.
+ *
  * Concurrency: an entry hands out one lease at a time. A second `acquire` for
  * a live entry queues on that entry's mutex and waits up to `acquireTimeoutMs`
  * (default 30s, spec §13.15) before failing with "previous turn".
  *
  * Lifecycle:
- * - LRU: when `maxProcesses` live entries exist, the least recently used one
- *   is dropped. If it is idle it closes immediately; if a turn is in flight it
- *   is marked evicted and closes when that lease releases.
- * - Idle TTL: each entry gets one `setTimeout`, cleared on every use and
- *   `unref()`d. `idleTTLms <= 0` disables the reaper. No `setInterval`.
- * - `invalidateSession(sessionID)` takes the **opencode** session id (the
- *   pool key's `sessionID`), not the ACP `sessionId`, because `model.ts` calls
- *   it that way on abort. It closes every entry whose key has that session id:
- *   an idle entry immediately, an in-flight entry after its lease releases.
- *   The wait is bounded by 3000ms (R27) so a wedged turn cannot block the
- *   caller forever; after the bound the client is force-closed and a late
- *   `release()` cannot resurrect the entry. Note that `model.ts` awaits
- *   `invalidateSession` before releasing its own lease, so the abort path can
- *   wait the full 3s before the forced close — that is the accepted R27 bound,
- *   not an unbounded block.
+ * - Capacity: `maxProcesses` bounds both mapped entries and live clients.
+ *   When a slot is needed the pool evicts the least recently used **idle**
+ *   entry first (close, then await its drain). Only if no idle entry exists
+ *   does it evict a busy LRU entry; that entry closes when its lease releases
+ *   and the creating acquire waits for the drain. The wait is bounded by
+ *   `acquireTimeoutMs`; on timeout the acquire fails with a "pool at capacity"
+ *   error instead of silently overshooting the cap.
+ * - Idle TTL: each entry gets one `setTimeout`, cleared on every use (including
+ *   acquire) and `unref()`d. The callback also bails when the entry is busy or
+ *   pending. `idleTTLms <= 0` disables the reaper. No `setInterval`.
+ * - `invalidateSession(sessionID)` takes the **opencode** session id (the pool
+ *   key's `sessionID`), not the ACP `sessionId`, because `model.ts` calls it
+ *   that way on abort. It invalidates the entries present at call time whose
+ *   key has that session id (snapshot-scoped: an entry created after the call
+ *   is unaffected): idle entries close immediately; in-flight entries close
+ *   after their lease releases. The wait is bounded by 3000ms (R27), then the
+ *   client is force-closed. `model.ts` releases its lease before awaiting this
+ *   call, so the abort path normally closes immediately; a late `release()`
+ *   cannot resurrect an invalidated entry. The key's drain keeps a same-key
+ *   acquire from spawning a replacement until the old client is closed.
  * - `release()` is idempotent. Releasing an invalidated/evicted/closed entry
  *   only opens its mutex; it never re-registers the entry or schedules a TTL.
  * - `dispose()` closes every entry and empties `liveCount` within 3000ms even
@@ -126,6 +146,10 @@ export class SessionPool {
   private readonly entries = new Map<string, Entry>();
   /** Every entry whose client has not finished closing, mapped or not. */
   private readonly live = new Set<Entry>();
+  /** Per-key close barriers; see `blockKey`/`openDrain`. */
+  private readonly drains = new Map<string, Promise<void>>();
+  /** Serializes capacity decisions so evictions cannot race each other. */
+  private capacityTail: Promise<void> = Promise.resolve();
   private useCounter = 0;
   private disposed = false;
   private disposePromise: Promise<void> | undefined;
@@ -138,8 +162,8 @@ export class SessionPool {
   }) {
     this.createClient = opts.createClient;
     this.maxProcesses = Number.isFinite(opts.maxProcesses) ? Math.max(1, Math.floor(opts.maxProcesses)) : 1;
-    this.idleTTLms = Number.isFinite(opts.idleTTLms) ? Math.max(0, opts.idleTTLms) : 0;
-    this.acquireTimeoutMs = opts.acquireTimeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
+    this.idleTTLms = Number.isFinite(opts.idleTTLms) ? Math.max(0, opts.idleTTLms) : DEFAULT_IDLE_TTL_MS;
+    this.acquireTimeoutMs = sanitizeTimeout(opts.acquireTimeoutMs, DEFAULT_ACQUIRE_TIMEOUT_MS);
   }
 
   async acquire(key: PoolKey): Promise<Lease> {
@@ -148,11 +172,19 @@ export class SessionPool {
     for (;;) {
       if (this.disposed) throw new Error("SessionPool is disposed");
 
-      const entry = this.entryFor(key, mapKey);
+      let entry = this.entries.get(mapKey);
+      if (entry !== undefined && isUsable(entry)) {
+        entry.pending += 1;
+        // M8: a queued/acquiring turn counts as use; the idle timer must not
+        // fire while this entry is leased.
+        this.clearTimer(entry);
+      } else {
+        entry = await this.reserveEntry(key, mapKey);
+      }
+
       const previous = entry.busy;
       const leaseGate = gate();
       entry.gates.add(leaseGate);
-      entry.pending += 1;
       entry.busy = previous.then(() => leaseGate.promise);
 
       let acquired = false;
@@ -165,18 +197,17 @@ export class SessionPool {
 
         if (this.disposed) throw new Error("SessionPool is disposed");
         // Invalidated or evicted while queued: start over with a fresh entry.
-        if (entry.invalidated || this.entries.get(mapKey) !== entry) continue;
+        if (!isUsable(entry) || this.entries.get(mapKey) !== entry) continue;
 
         try {
           await entry.ready;
         } catch (error) {
-          this.detach(entry);
           await this.closeEntry(entry);
           throw error;
         }
 
         if (this.disposed) throw new Error("SessionPool is disposed");
-        if (entry.invalidated || this.entries.get(mapKey) !== entry) continue;
+        if (!isUsable(entry) || this.entries.get(mapKey) !== entry) continue;
 
         acquired = true;
         entry.active += 1;
@@ -184,6 +215,7 @@ export class SessionPool {
         return this.makeLease(entry, leaseGate);
       } finally {
         entry.pending = Math.max(0, entry.pending - 1);
+        this.notifyIdle(entry);
         if (!acquired) {
           entry.gates.delete(leaseGate);
           leaseGate.open();
@@ -193,18 +225,21 @@ export class SessionPool {
   }
 
   async invalidateSession(sessionID: string): Promise<void> {
+    // Snapshot-scoped: entries created after this loop are not touched.
     const affected: Entry[] = [];
     for (const entry of [...this.live]) {
       if (entry.key.sessionID !== sessionID) continue;
       entry.invalidated = true;
       this.clearTimer(entry);
-      this.detach(entry);
+      this.blockKey(entry);
       affected.push(entry);
     }
 
     await Promise.all(
       affected.map(async (entry) => {
-        if (entry.active > 0 && !entry.closed) await this.whenIdle(entry, INVALIDATE_TIMEOUT_MS);
+        if ((entry.active > 0 || entry.pending > 0) && !entry.closed) {
+          await this.whenIdle(entry, INVALIDATE_TIMEOUT_MS);
+        }
         await this.closeEntry(entry);
       }),
     );
@@ -225,9 +260,7 @@ export class SessionPool {
     for (const entry of entries) {
       entry.invalidated = true;
       this.clearTimer(entry);
-      this.detach(entry);
-      const waiters = entry.idleWaiters.splice(0);
-      for (const waiter of waiters) waiter();
+      this.blockKey(entry);
     }
 
     const closes = entries.map((entry) => this.closeEntry(entry));
@@ -241,19 +274,76 @@ export class SessionPool {
       entry.closed = true;
       this.live.delete(entry);
       this.clearTimer(entry);
+      // Release any acquire still parked on this key; it re-checks `disposed`.
+      this.openDrain(entry);
     }
   }
 
-  private entryFor(key: PoolKey, mapKey: string): Entry {
-    const existing = this.entries.get(mapKey);
-    if (existing && !existing.invalidated) return existing;
-    return this.createEntry(key, mapKey);
+  /**
+   * Returns a live entry for `mapKey` with one `pending` slot reserved for the
+   * caller, creating it only after any same-key close barrier has settled and
+   * capacity allows a new process.
+   */
+  private reserveEntry(key: PoolKey, mapKey: string): Promise<Entry> {
+    return this.withCapacityLock(async () => {
+      for (;;) {
+        if (this.disposed) throw new Error("SessionPool is disposed");
+
+        const blocked = this.drains.get(mapKey);
+        if (blocked !== undefined) {
+          await withTimeout(
+            blocked,
+            this.acquireTimeoutMs,
+            () => new Error("SessionPool: timed out waiting for the previous process to close"),
+          );
+          continue;
+        }
+
+        const existing = this.entries.get(mapKey);
+        if (existing !== undefined) {
+          if (isUsable(existing)) {
+            existing.pending += 1;
+            this.clearTimer(existing);
+            return existing;
+          }
+          // Defensive: an unusable entry still in the map without a drain.
+          await this.blockKey(existing);
+          continue;
+        }
+
+        if (this.entries.size < this.maxProcesses && this.live.size < this.maxProcesses) {
+          return this.createEntry(key, mapKey);
+        }
+
+        // Two-pass LRU: an idle victim frees a process without waiting for a
+        // turn; only fall back to a busy one when nothing is idle.
+        const idle = this.pickVictim(true);
+        if (idle !== undefined) {
+          const drain = this.markEvicted(idle);
+          await withTimeout(drain, this.acquireTimeoutMs, () => this.capacityError());
+          continue;
+        }
+
+        const busy = this.pickVictim(false);
+        if (busy !== undefined) {
+          const drain = this.markEvicted(busy);
+          await withTimeout(drain, this.acquireTimeoutMs, () => this.capacityError());
+          continue;
+        }
+
+        // Everything is pending or already closing: wait for one of them.
+        const wait = this.waitForAnySlot();
+        if (wait === undefined) throw this.capacityError();
+        await withTimeout(wait, this.acquireTimeoutMs, () => this.capacityError());
+      }
+    });
   }
 
   private createEntry(key: PoolKey, mapKey: string): Entry {
     if (this.disposed) throw new Error("SessionPool is disposed");
-    this.evictForCapacity();
 
+    // Capacity was secured by `reserveEntry`; creating the client here means a
+    // throwing factory cannot evict anything or leave a half-registered entry.
     const client = this.createClient(key);
     const entry: Entry = {
       key: { ...key },
@@ -264,7 +354,9 @@ export class SessionPool {
       busy: Promise.resolve(),
       lastUsed: ++this.useCounter,
       active: 0,
-      pending: 0,
+      // Reserved for the acquiring caller, so eviction cannot pick this entry
+      // before its `acquire` reaches the mutex.
+      pending: 1,
       idleWaiters: [],
       gates: new Set(),
       timer: undefined,
@@ -273,6 +365,7 @@ export class SessionPool {
       evicted: false,
       closed: false,
       closing: undefined,
+      drain: undefined,
     };
 
     const ready = (async () => {
@@ -306,10 +399,7 @@ export class SessionPool {
         entry.active = Math.max(0, entry.active - 1);
         entry.gates.delete(leaseGate);
         leaseGate.open();
-        if (entry.active === 0) {
-          const waiters = entry.idleWaiters.splice(0);
-          for (const waiter of waiters) waiter();
-        }
+        this.notifyIdle(entry);
 
         if (entry.evicted) {
           void this.closeEntry(entry);
@@ -326,25 +416,48 @@ export class SessionPool {
     };
   }
 
-  private evictForCapacity(): void {
-    while (this.entries.size >= this.maxProcesses) {
-      let victim: Entry | undefined;
-      for (const candidate of this.entries.values()) {
-        // Never evict an entry an acquire is still creating or queueing on:
-        // that would make the two acquires evict each other indefinitely.
-        if (candidate.pending > 0) continue;
-        if (victim === undefined || candidate.lastUsed < victim.lastUsed) victim = candidate;
-      }
-      // All entries are mid-acquire; allow a temporary overshoot rather than
-      // livelocking. The next acquire after they settle evicts down to the cap.
-      if (victim === undefined) break;
-
-      victim.evicted = true;
-      this.detach(victim);
-      this.clearTimer(victim);
-      if (victim.active === 0) void this.closeEntry(victim);
-      // A busy victim is closed by `release()` once its turn ends.
+  private pickVictim(idleOnly: boolean): Entry | undefined {
+    let victim: Entry | undefined;
+    for (const candidate of this.entries.values()) {
+      if (candidate.evicted || candidate.closed || candidate.invalidated) continue;
+      // Never evict an entry an acquire is still creating or queueing on:
+      // that would make two acquires evict each other indefinitely.
+      if (candidate.pending > 0) continue;
+      if (idleOnly && candidate.active > 0) continue;
+      if (victim === undefined || candidate.lastUsed < victim.lastUsed) victim = candidate;
     }
+    return victim;
+  }
+
+  /** Marks `entry` evicted and returns the drain that settles when it closes. */
+  private markEvicted(entry: Entry): Promise<void> {
+    entry.evicted = true;
+    this.clearTimer(entry);
+    const drain = this.blockKey(entry);
+    // The guard is what keeps a turn in flight from being killed early; a busy
+    // victim is closed by `release()` instead.
+    if (entry.active === 0) void this.closeEntry(entry);
+    return drain;
+  }
+
+  private waitForAnySlot(): Promise<void> | undefined {
+    const waits: Promise<void>[] = [];
+    for (const entry of this.live) {
+      if (entry.closed) continue;
+      if (entry.drain !== undefined) {
+        waits.push(entry.drain.promise);
+      } else if (entry.active > 0 || entry.pending > 0) {
+        waits.push(this.whenIdle(entry, Number.POSITIVE_INFINITY));
+      }
+    }
+    if (waits.length === 0) return undefined;
+    return Promise.race(waits);
+  }
+
+  private capacityError(): Error {
+    return new Error(
+      `SessionPool at capacity: ${this.live.size} live process(es) with maxProcesses ${this.maxProcesses}`,
+    );
   }
 
   private scheduleIdle(entry: Entry): void {
@@ -353,9 +466,10 @@ export class SessionPool {
 
     const timer = setTimeout(() => {
       entry.timer = undefined;
-      if (entry.active > 0 || entry.invalidated || entry.closed) return;
+      if (entry.active > 0 || entry.pending > 0 || entry.invalidated || entry.evicted || entry.closed) return;
       if (this.entries.get(entry.mapKey) !== entry) return;
-      this.detach(entry);
+      // `closeEntry` registers the drain synchronously, so a same-key acquire
+      // cannot spawn a replacement before this client is closed.
       void this.closeEntry(entry);
     }, this.idleTTLms);
     timer.unref?.();
@@ -369,7 +483,23 @@ export class SessionPool {
     }
   }
 
-  /** Removes the entry from the lookup map, leaving `live` until it closes. */
+  /** Registers (idempotently) the close barrier for an entry's key. */
+  private blockKey(entry: Entry): Promise<void> {
+    if (entry.drain === undefined) {
+      entry.drain = gate();
+      this.drains.set(entry.mapKey, entry.drain.promise);
+    }
+    return entry.drain.promise;
+  }
+
+  private openDrain(entry: Entry): void {
+    const drain = entry.drain;
+    if (drain === undefined) return;
+    if (this.drains.get(entry.mapKey) === drain.promise) this.drains.delete(entry.mapKey);
+    drain.open();
+  }
+
+  /** Removes the entry from the lookup map; only `closeEntry` calls this. */
   private detach(entry: Entry): void {
     if (this.entries.get(entry.mapKey) === entry) this.entries.delete(entry.mapKey);
   }
@@ -378,20 +508,26 @@ export class SessionPool {
     entry.lastUsed = ++this.useCounter;
   }
 
+  private notifyIdle(entry: Entry): void {
+    if (entry.active > 0 || entry.pending > 0) return;
+    const waiters = entry.idleWaiters.splice(0);
+    for (const waiter of waiters) waiter();
+  }
+
   private whenIdle(entry: Entry, timeoutMs: number): Promise<void> {
-    if (entry.active === 0) return Promise.resolve();
+    if (entry.active === 0 && entry.pending === 0) return Promise.resolve();
     return new Promise<void>((resolve) => {
       let settled = false;
       const finish = (): void => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
         const index = entry.idleWaiters.indexOf(finish);
         if (index >= 0) entry.idleWaiters.splice(index, 1);
         resolve();
       };
-      const timer = setTimeout(finish, timeoutMs);
-      timer.unref?.();
+      const timer = Number.isFinite(timeoutMs) ? setTimeout(finish, timeoutMs) : undefined;
+      timer?.unref?.();
       entry.idleWaiters.push(finish);
     });
   }
@@ -401,6 +537,9 @@ export class SessionPool {
 
     entry.closed = true;
     entry.invalidated = true;
+    // Register the barrier before detaching: any acquire that observes the
+    // missing map slot must also observe this promise and wait for close.
+    this.blockKey(entry);
     this.clearTimer(entry);
     this.detach(entry);
 
@@ -420,9 +559,34 @@ export class SessionPool {
         // A rejecting close must not leak the entry or fail its caller.
       } finally {
         this.live.delete(entry);
+        this.openDrain(entry);
       }
     })();
     entry.closing = closing;
     return closing;
   }
+
+  private withCapacityLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.capacityTail;
+    const slot = gate();
+    this.capacityTail = previous.then(() => slot.promise);
+    return previous.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        slot.open();
+      }
+    });
+  }
+}
+
+function isUsable(entry: Entry): boolean {
+  return !entry.invalidated && !entry.evicted && !entry.closed;
+}
+
+function sanitizeTimeout(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  // Clamp: 0/negative would otherwise mean "unbounded", which callers must
+  // never get by accident.
+  return Math.max(1, Math.floor(value));
 }

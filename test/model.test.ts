@@ -370,6 +370,10 @@ describe("DevinLanguageModel.doStream cancellation", () => {
     });
     const lease = leaseFor(client);
     const { pool, invalidateSession } = poolWith([lease]);
+    let releasedBeforeInvalidate = false;
+    invalidateSession.mockImplementation(async () => {
+      releasedBeforeInvalidate = (lease.release as ReturnType<typeof vi.fn>).mock.calls.length > 0;
+    });
     const model = makeModel({ pool });
 
     const { stream } = await model.doStream(callOptions({ abortSignal: controller.signal }));
@@ -394,6 +398,8 @@ describe("DevinLanguageModel.doStream cancellation", () => {
     expect(client.cancel).toHaveBeenCalledWith("acp-session-1");
     expect(invalidateSession).toHaveBeenCalledTimes(1);
     expect(invalidateSession).toHaveBeenCalledWith("sess-1");
+    // I4: release happens before invalidation so the pool sees active === 0.
+    expect(releasedBeforeInvalidate).toBe(true);
     expect(finishOf(parts).finishReason.unified).toBe("other");
     expect(parts.filter((part) => part.type === "text-end")).toHaveLength(1);
     expect(lease.release).toHaveBeenCalledTimes(1);

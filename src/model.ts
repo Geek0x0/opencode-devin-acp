@@ -475,6 +475,12 @@ export class DevinLanguageModel implements LanguageModelV3 {
 
       let usage: AcpUsage | undefined;
       let abortPromise: Promise<void> | undefined;
+      let leaseReleased = false;
+      const releaseLease = (): void => {
+        if (leaseReleased) return;
+        leaseReleased = true;
+        lease.release();
+      };
 
       const abortTurn = (): Promise<void> => {
         abortPromise ??= (async () => {
@@ -483,12 +489,17 @@ export class DevinLanguageModel implements LanguageModelV3 {
           } catch {
             // Cancellation is best effort; the stream still closes locally.
           }
+          // Release before invalidating: the pool waits for `active === 0`, and
+          // `invalidateSession` marks/detaches synchronously before its first
+          // await, so a queued acquire cannot slip into this entry. This keeps
+          // the abort path from paying the full 3s R27 bound.
+          releaseLease();
           try {
             // Drop the entry instead of releasing it back for reuse while the
             // abandoned turn may still be streaming inside the ACP session.
             await this.deps.pool.invalidateSession(lease.key.sessionID);
           } catch {
-            // The lease release below still returns the entry to the pool.
+            // The lease release above is idempotent; nothing else to undo.
           }
         })();
         return abortPromise;
@@ -544,7 +555,7 @@ export class DevinLanguageModel implements LanguageModelV3 {
         return;
       } finally {
         signal.removeEventListener("abort", onAbort);
-        lease.release();
+        releaseLease();
       }
     }
   }
