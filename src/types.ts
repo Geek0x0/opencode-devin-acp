@@ -26,9 +26,8 @@ export type AcpFatalError = Error & { readonly kind: "acp-fatal" };
 export type AcpRestartError = Error & { readonly kind: "acp-restart" };
 
 /**
- * Normalized catalog entry consumed by the provider registration and the
- * language model. Not part of the locked §Interfaces list; it names the
- * structural type that `parseCatalog` returns and `DevinLanguageModel` takes.
+ * Locked catalog-entry type: one normalized model produced by `parseCatalog`
+ * and consumed by provider registration and `DevinLanguageModel`.
  */
 export type ModelInfo = {
   modelID: string;
@@ -37,3 +36,6 @@ export type ModelInfo = {
   limit: { context: number; output: number };
   cost: { input: number; output: number; cache: { read: number } };
 };
+
+/** Locked catalog shape returned by `parseCatalog` (ledger ruling R1). */
+export type Catalog = { models: ModelInfo[]; families: string[] };

@@ -1,12 +1,5 @@
-export function parseCatalog(_json: unknown): {
-  models: Array<{
-    modelID: string;
-    name: string;
-    family: string;
-    limit: { context: number; output: number };
-    cost: { input: number; output: number; cache: { read: number } };
-  }>;
-  families: string[];
-} {
+import type { Catalog } from "./types.js";
+
+export function parseCatalog(_json: unknown): Catalog {
   throw new Error("not implemented: parseCatalog");
 }
