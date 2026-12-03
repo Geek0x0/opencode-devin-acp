@@ -116,7 +116,10 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
  *   does it evict a busy LRU entry; that entry closes when its lease releases
  *   and the creating acquire waits for the drain. The wait is bounded by
  *   `acquireTimeoutMs`; on timeout the acquire fails with a "pool at capacity"
- *   error instead of silently overshooting the cap.
+ *   error instead of silently overshooting the cap. The client factory is
+ *   called before a victim is evicted (a throwing factory leaves warm entries
+ *   untouched); a client created for an attempt that then times out or loses a
+ *   race is closed best-effort.
  * - Idle TTL: each entry gets one `setTimeout`, cleared on every use (including
  *   acquire) and `unref()`d. The callback also bails when the entry is busy or
  *   pending. `idleTTLms <= 0` disables the reaper. No `setInterval`.
@@ -281,70 +284,86 @@ export class SessionPool {
 
   /**
    * Returns a live entry for `mapKey` with one `pending` slot reserved for the
-   * caller, creating it only after any same-key close barrier has settled and
-   * capacity allows a new process.
+   * caller. The client factory runs before any victim is evicted (a throwing
+   * factory leaves warm entries untouched); the entry itself is registered
+   * only after same-key close barriers settle and capacity allows it.
    */
   private reserveEntry(key: PoolKey, mapKey: string): Promise<Entry> {
     return this.withCapacityLock(async () => {
-      for (;;) {
-        if (this.disposed) throw new Error("SessionPool is disposed");
+      // Created before any eviction: if the factory throws, existing warm
+      // entries must be left untouched. Reused across loop iterations.
+      let client: AcpClient | undefined;
+      try {
+        for (;;) {
+          if (this.disposed) throw new Error("SessionPool is disposed");
 
-        const blocked = this.drains.get(mapKey);
-        if (blocked !== undefined) {
-          await withTimeout(
-            blocked,
-            this.acquireTimeoutMs,
-            () => new Error("SessionPool: timed out waiting for the previous process to close"),
-          );
-          continue;
-        }
-
-        const existing = this.entries.get(mapKey);
-        if (existing !== undefined) {
-          if (isUsable(existing)) {
-            existing.pending += 1;
-            this.clearTimer(existing);
-            return existing;
+          const blocked = this.drains.get(mapKey);
+          if (blocked !== undefined) {
+            await withTimeout(
+              blocked,
+              this.acquireTimeoutMs,
+              () => new Error("SessionPool: timed out waiting for the previous process to close"),
+            );
+            continue;
           }
-          // Defensive: an unusable entry still in the map without a drain.
-          await this.blockKey(existing);
-          continue;
-        }
 
-        if (this.entries.size < this.maxProcesses && this.live.size < this.maxProcesses) {
-          return this.createEntry(key, mapKey);
-        }
+          const existing = this.entries.get(mapKey);
+          if (existing !== undefined) {
+            if (isUsable(existing)) {
+              if (client !== undefined) void client.close().catch(() => {});
+              existing.pending += 1;
+              this.clearTimer(existing);
+              return existing;
+            }
+            // Defensive: an unusable entry still in the map without a drain.
+            await this.blockKey(existing);
+            continue;
+          }
 
-        // Two-pass LRU: an idle victim frees a process without waiting for a
-        // turn; only fall back to a busy one when nothing is idle.
-        const idle = this.pickVictim(true);
-        if (idle !== undefined) {
-          const drain = this.markEvicted(idle);
-          await withTimeout(drain, this.acquireTimeoutMs, () => this.capacityError());
-          continue;
-        }
+          if (this.entries.size < this.maxProcesses && this.live.size < this.maxProcesses) {
+            client ??= this.createClient(key);
+            return this.createEntry(key, mapKey, client);
+          }
 
-        const busy = this.pickVictim(false);
-        if (busy !== undefined) {
-          const drain = this.markEvicted(busy);
-          await withTimeout(drain, this.acquireTimeoutMs, () => this.capacityError());
-          continue;
-        }
+          // Capacity is needed: create the client before evicting anything so
+          // a throwing factory cannot destroy a warm victim for nothing. It is
+          // created only when there is a victim to evict, not while waiting.
+          const idle = this.pickVictim(true);
+          if (idle !== undefined) {
+            client ??= this.createClient(key);
+            const drain = this.markEvicted(idle);
+            await withTimeout(drain, this.acquireTimeoutMs, () => this.capacityError());
+            continue;
+          }
 
-        // Everything is pending or already closing: wait for one of them.
-        const wait = this.waitForAnySlot();
-        if (wait === undefined) throw this.capacityError();
-        await withTimeout(wait, this.acquireTimeoutMs, () => this.capacityError());
+          const busy = this.pickVictim(false);
+          if (busy !== undefined) {
+            client ??= this.createClient(key);
+            const drain = this.markEvicted(busy);
+            await withTimeout(drain, this.acquireTimeoutMs, () => this.capacityError());
+            continue;
+          }
+
+          // Everything is pending or already closing: wait for one of them.
+          const wait = this.waitForAnySlot();
+          if (wait === undefined) throw this.capacityError();
+          await withTimeout(wait, this.acquireTimeoutMs, () => this.capacityError());
+        }
+      } catch (error) {
+        // The factory succeeded but the entry was never registered (timeout,
+        // dispose, ...): close the orphan without blocking the failure.
+        if (client !== undefined) void client.close().catch(() => {});
+        throw error;
       }
     });
   }
 
-  private createEntry(key: PoolKey, mapKey: string): Entry {
+  private createEntry(key: PoolKey, mapKey: string, client: AcpClient): Entry {
     if (this.disposed) throw new Error("SessionPool is disposed");
 
-    // Capacity was secured by `reserveEntry`; creating the client here means a
-    // throwing factory cannot evict anything or leave a half-registered entry.
-    const client = this.createClient(key);
+    // `reserveEntry` secured capacity and created the client before any
+    // eviction, so registration cannot fail because of the factory and cannot
+    // evict a warm entry. This method only records the entry.
     const entry: Entry = {
       key: { ...key },
       mapKey,

@@ -212,26 +212,117 @@ describe("SessionPool capacity", () => {
     });
 
     await flushMicrotasks();
-    expect(createClient).toHaveBeenCalledTimes(1);
+    // A (1) + B's client, created before B evicts A (2).
+    expect(createClient).toHaveBeenCalledTimes(2);
     expect(b).toBeUndefined();
     expect(aAgain).toBeUndefined();
 
     a.release();
     const leaseB = await bPending;
-    expect(createClient).toHaveBeenCalledTimes(2);
     expect(leaseB.client).not.toBe(a.client);
 
     // The second A must not spawn while B owns the only capacity slot.
     await flushMicrotasks();
     expect(aAgain).toBeUndefined();
-    expect(createClient).toHaveBeenCalledTimes(2);
 
     leaseB.release();
     const leaseA2 = await aAgainPending;
+    // A-again reused the client it pre-created while B held the slot.
     expect(createClient).toHaveBeenCalledTimes(3);
     expect(leaseA2.client).not.toBe(a.client);
     expect(clients[0]!.close).toHaveBeenCalledTimes(1);
     leaseA2.release();
+  });
+
+  it("waits for the evicted key's drain even after a different entry frees a slot", async () => {
+    vi.useFakeTimers();
+    const { createClient, clients } = fakeFactory();
+    const pool = makePool({ createClient, maxProcesses: 2, acquireTimeoutMs: 30_000 });
+
+    const a = await pool.acquire(key("sess-1", "a"));
+    const b = await pool.acquire(key("sess-1", "b"));
+
+    // C needs a slot: both entries are busy, so it marks the older A evicted
+    // and then times out waiting for A's turn.
+    const cResult = pool.acquire(key("sess-1", "c")).then(
+      () => undefined,
+      (error: Error) => error,
+    );
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(30_000);
+    const cError = await cResult;
+    expect(cError).toBeInstanceOf(Error);
+    expect((cError as Error).message).toMatch(/at capacity/);
+    expect(clients[0]!.close).not.toHaveBeenCalled();
+    // A (2) + B (1) + the orphan client C pre-created before evicting.
+    expect(createClient).toHaveBeenCalledTimes(3);
+    expect(clients[2]!.close).toHaveBeenCalledTimes(1);
+
+    // B frees a capacity slot while the evicted A is still live.
+    b.release();
+    await flushMicrotasks();
+    expect(pool.liveCount).toBe(2);
+
+    let aAgain: Lease | undefined;
+    const aAgainPending = pool.acquire(key("sess-1", "a")).then((lease) => {
+      aAgain = lease;
+      return lease;
+    });
+    await flushMicrotasks();
+
+    // The freed slot must not be used for a second A while the old A is live:
+    // this is the acquire-side drain, not the capacity lock or B's eviction.
+    expect(aAgain).toBeUndefined();
+    expect(createClient).toHaveBeenCalledTimes(3);
+
+    a.release();
+    const leaseA2 = await aAgainPending;
+    expect(createClient).toHaveBeenCalledTimes(4);
+    expect(leaseA2.client).not.toBe(a.client);
+    expect(clients[0]!.close).toHaveBeenCalledTimes(1);
+    leaseA2.release();
+  });
+
+  it("does not evict when the client factory throws", async () => {
+    const factory = fakeFactory();
+    const createClient = vi.fn((k: PoolKey): AcpClient => {
+      if (factory.clients.length >= 1) throw new Error("spawn failed");
+      return factory.createClient(k);
+    });
+    const pool = makePool({ createClient, maxProcesses: 1 });
+
+    const a = await pool.acquire(key("sess-1", "a"));
+    a.release();
+    expect(factory.clients[0]!.close).not.toHaveBeenCalled();
+
+    // The factory is called before eviction, so a failure must leave the warm
+    // idle entry untouched.
+    await expect(pool.acquire(key("sess-1", "b"))).rejects.toThrow("spawn failed");
+    expect(factory.clients[0]!.close).not.toHaveBeenCalled();
+    expect(pool.liveCount).toBe(1);
+
+    const again = await pool.acquire(key("sess-1", "a"));
+    expect(again.client).toBe(a.client);
+    again.release();
+  });
+
+  it("prefers an idle victim over an older busy entry", async () => {
+    const { createClient, clients } = fakeFactory();
+    const pool = makePool({ createClient, maxProcesses: 2, acquireTimeoutMs: 50 });
+
+    const a = await pool.acquire(key("sess-1", "a"));
+    const b = await pool.acquire(key("sess-1", "b"));
+    b.release();
+    expect(pool.liveCount).toBe(2);
+
+    // A is older but busy; B is newer but idle. Evicting A would wait for a
+    // turn (and fail at 50ms), so the idle-first pass must pick B.
+    const c = await pool.acquire(key("sess-1", "c"));
+    expect(clients[1]!.close).toHaveBeenCalledTimes(1);
+    expect(clients[0]!.close).not.toHaveBeenCalled();
+    expect(c.client).toBe(clients[2]);
+    a.release();
+    c.release();
   });
 
   it("rejects with a capacity error instead of overshooting maxProcesses", async () => {
@@ -242,11 +333,13 @@ describe("SessionPool capacity", () => {
     const b = await pool.acquire(key("sess-1", "b"));
 
     await expect(pool.acquire(key("sess-1", "c"))).rejects.toThrow(/at capacity/);
-    expect(createClient).toHaveBeenCalledTimes(2);
+    // A (1) + B (2) + the orphan client C pre-created before evicting.
+    expect(createClient).toHaveBeenCalledTimes(3);
+    expect(clients[2]!.close).toHaveBeenCalledTimes(1);
 
     b.release();
     const c = await pool.acquire(key("sess-1", "c"));
-    expect(createClient).toHaveBeenCalledTimes(3);
+    expect(createClient).toHaveBeenCalledTimes(4);
     expect(clients[1]!.close).toHaveBeenCalledTimes(1);
     a.release();
     c.release();
