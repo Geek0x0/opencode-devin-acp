@@ -109,7 +109,8 @@ function updateText(update: AcpUpdate): string {
 /**
  * Runs the compaction request through the ACP pool as a normal prompt and
  * returns the streamed summary. Any failure leaves `result` unset so opencode
- * falls back to its own compaction request (spec §14.C).
+ * falls back to its own compaction request (kind `compaction`), which
+ * `DevinLanguageModel` runs on a freshly invalidated ACP session (spec §14.C).
  */
 async function runCompaction(
   ctx: OpenCodePlugin.Context,

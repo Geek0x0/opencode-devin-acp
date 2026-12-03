@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { toAcpPrompt } from "../src/prompt.js";
+import { fromOpencodeMessages, toAcpPrompt } from "../src/prompt.js";
 
 const MB = 1024 * 1024;
 
@@ -393,5 +393,24 @@ describe("toAcpPrompt reasoning and unknown parts", () => {
     });
 
     expect(blocks).toEqual([{ type: "text", text: "kept" }]);
+  });
+});
+
+describe("fromOpencodeMessages media", () => {
+  it("turns ref and payload-less media into visible placeholders", () => {
+    const parts = fromOpencodeMessages([
+      {
+        role: "user",
+        content: [
+          { type: "media", media: { source: { type: "ref", provider: "p", id: "file-42" }, mediaType: "image/png" } },
+          { type: "media", filename: "clip.wav", media: { source: { type: "bytes", mediaType: "audio/wav" } } },
+        ],
+      },
+    ]);
+
+    expect(textBlocks(toAcpPrompt({ system: [], messages: parts, firstTurn: false }))).toEqual([
+      "[attachment ref file-42] (image/png)",
+      "[attachment clip.wav] (audio/wav)",
+    ]);
   });
 });

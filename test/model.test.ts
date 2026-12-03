@@ -535,7 +535,7 @@ describe("DevinLanguageModel.doStream early abort", () => {
 });
 
 describe("DevinLanguageModel.doStream request guards", () => {
-  it.each(["title", "compaction", "generate"])(
+  it.each(["title", "generate", "auxiliary"])(
     "never acquires from the pool for a %s request",
     async (kind) => {
       const client = scriptedClient({ stopReason: "end_turn" });
@@ -556,6 +556,69 @@ describe("DevinLanguageModel.doStream request guards", () => {
       expect(log).toHaveBeenCalledWith(expect.stringContaining(kind));
     },
   );
+
+  it("runs a compaction request on a freshly invalidated ACP session", async () => {
+    const live = scriptedClient({ stopReason: "end_turn" });
+    const fresh = scriptedClient({
+      stopReason: "end_turn",
+      updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "summary" } }],
+    });
+    const { pool, acquire, invalidateSession } = poolWith([leaseFor(live, "acp-live"), leaseFor(fresh, "acp-fresh")]);
+    const order: string[] = [];
+    acquire.mockImplementation(async () => {
+      order.push("acquire");
+      return order.filter((entry) => entry === "acquire").length === 1
+        ? leaseFor(live, "acp-live")
+        : leaseFor(fresh, "acp-fresh");
+    });
+    invalidateSession.mockImplementation(async () => {
+      order.push("invalidate");
+    });
+    const model = makeModel({ pool });
+    const history = [
+      { role: "system", content: "be nice" },
+      { role: "user", content: [{ type: "text", text: "one" }] },
+      { role: "assistant", content: [{ type: "text", text: "answer" }] },
+      { role: "user", content: [{ type: "text", text: "summarize" }] },
+    ];
+
+    await collect(model, callOptions({ prompt: history.slice(0, 2) }));
+    const parts = await collect(
+      model,
+      callOptions({
+        prompt: history,
+        headers: { "x-opencode-session": "sess-1", "x-opencode-cwd": "/tmp/work", "x-opencode-kind": "compaction" },
+      }),
+    );
+
+    expect(order).toEqual(["acquire", "invalidate", "acquire"]);
+    expect(invalidateSession).toHaveBeenCalledWith("sess-1");
+    expect(fresh.prompt.mock.calls[0]![1]).toEqual([
+      { type: "text", text: "[client system context]\n\nbe nice" },
+      { type: "text", text: "one" },
+      { type: "text", text: "answer" },
+      { type: "text", text: "summarize" },
+    ]);
+    expect(parts.some((part) => part.type === "error")).toBe(false);
+    expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["summary"]);
+    expect(finishOf(parts).finishReason).toEqual({ unified: "stop", raw: "end_turn" });
+  });
+
+  it("fails locally instead of sending an empty prompt to a reused session", async () => {
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+    const turnOne = [{ role: "user", content: [{ type: "text", text: "one" }] }];
+
+    await collect(model, callOptions({ prompt: turnOne }));
+    const parts = await collect(
+      model,
+      callOptions({ prompt: [...turnOne, { role: "assistant", content: [{ type: "text", text: "answer" }] }] }),
+    );
+
+    expect(client.prompt).toHaveBeenCalledTimes(1);
+    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
+    expect((parts[0].error as Error).message).toMatch(/no new user message/);
+  });
 
   it("runs a primary request through the pool", async () => {
     const client = scriptedClient({ stopReason: "end_turn" });
@@ -773,6 +836,58 @@ describe("DevinLanguageModel pool key", () => {
     await collect(makeModel({ pool }), callOptions({ prompt: history }));
 
     expect(client.prompt.mock.calls[1]![1]).toEqual([{ type: "text", text: "two" }]);
+  });
+
+  it("still treats the session as new after its first prompt failed with an RPC error", async () => {
+    let calls = 0;
+    const client = {
+      prompt: vi.fn(async (_id: string, _blocks: unknown[], _call: FakePromptOptions) => {
+        calls += 1;
+        if (calls === 1) throw Object.assign(new Error("rpc failure"), { code: -32603 });
+        return "end_turn" as AcpStopReason;
+      }),
+      cancel: vi.fn(async () => {}),
+    };
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+    const options = callOptions({
+      prompt: [
+        { role: "system", content: "be nice" },
+        { role: "user", content: [{ type: "text", text: "hi" }] },
+      ],
+    });
+
+    const failed = await collect(model, options);
+    await collect(model, options);
+
+    expect(failed.map((part) => part.type)).toEqual(["error", "finish"]);
+    expect(client.prompt.mock.calls[1]![1]).toEqual([
+      { type: "text", text: "[client system context]\n\nbe nice" },
+      { type: "text", text: "hi" },
+    ]);
+  });
+
+  it("treats the same ACP session id on two different clients as two first turns", async () => {
+    const first = scriptedClient({ stopReason: "end_turn" });
+    const second = scriptedClient({ stopReason: "end_turn" });
+    const { pool } = poolWith([leaseFor(first, "bemused-fenugreek"), leaseFor(second, "bemused-fenugreek")]);
+    const model = makeModel({ pool });
+    const history = [
+      { role: "system", content: "be nice" },
+      { role: "user", content: [{ type: "text", text: "one" }] },
+      { role: "assistant", content: [{ type: "text", text: "answer" }] },
+      { role: "user", content: [{ type: "text", text: "two" }] },
+    ];
+
+    await collect(model, callOptions({ prompt: history.slice(0, 2) }));
+    await collect(model, callOptions({ prompt: history }));
+
+    expect(first.prompt.mock.calls[0]![1][0]).toEqual({ type: "text", text: "[client system context]\n\nbe nice" });
+    expect(second.prompt.mock.calls[0]![1]).toEqual([
+      { type: "text", text: "[client system context]\n\nbe nice" },
+      { type: "text", text: "one" },
+      { type: "text", text: "answer" },
+      { type: "text", text: "two" },
+    ]);
   });
 
   it("replays the full folded history into a new ACP session after a key change", async () => {

@@ -11,9 +11,6 @@ import { resolveSettings } from "./config.js";
 import { toAcpPrompt } from "./prompt.js";
 import type { AcpStopReason, AcpUpdate, AcpUsage, DevinSettings, ModelInfo, PoolKey } from "./types.js";
 
-/** Bound the first-turn marker set for long-lived model instances. */
-const MAX_TRACKED_SESSIONS = 1024;
-
 const HEADER_SESSION = "x-opencode-session";
 const HEADER_AGENT = "x-opencode-agent";
 const HEADER_CWD = "x-opencode-cwd";
@@ -22,17 +19,20 @@ const HEADER_KIND = "x-opencode-kind";
 const ABORTED = Symbol("aborted");
 
 /**
- * ACP session ids that already received a prompt, per pool. opencode may build
- * a fresh `DevinLanguageModel` per request, so this cannot live on the
- * instance; ACP session ids are unique, so one set per pool is safe.
+ * ACP session ids that completed a prompt, keyed by the client (one `devin acp`
+ * process) that owns them. opencode may build a fresh `DevinLanguageModel` per
+ * request, so this cannot live on the instance. Session ids are only unique
+ * within one process, so they are never compared across clients; a crash
+ * rebuild or a new pool entry has a new client and therefore starts fresh, and
+ * the record is collected with the client (no cap, no eviction).
  */
-const seenSessionsByPool = new WeakMap<SessionPool, Set<string>>();
+const promptedSessions = new WeakMap<object, Set<string>>();
 
-function seenSessionsFor(pool: SessionPool): Set<string> {
-  let seen = seenSessionsByPool.get(pool);
+function promptedSessionsOf(client: object): Set<string> {
+  let seen = promptedSessions.get(client);
   if (seen === undefined) {
     seen = new Set<string>();
-    seenSessionsByPool.set(pool, seen);
+    promptedSessions.set(client, seen);
   }
   return seen;
 }
@@ -416,14 +416,11 @@ export class DevinLanguageModel implements LanguageModelV3 {
   readonly settings: DevinSettings;
 
   private readonly deps: DevinLanguageModelDeps;
-  /** ACP session ids that already received a prompt (system block + history). */
-  private readonly seenSessions: Set<string>;
 
   constructor(deps: DevinLanguageModelDeps) {
     this.deps = deps;
     this.modelId = deps.modelInfo.modelID;
     this.settings = effectiveSettings(deps);
-    this.seenSessions = seenSessionsFor(deps.pool);
   }
 
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
@@ -470,11 +467,13 @@ export class DevinLanguageModel implements LanguageModelV3 {
     }
 
     const headers = normalizeHeaders(options.headers);
-    // Spec §14.C: only primary turns may run inside the user's ACP session.
-    // Title/compaction/generate requests are answered by session hooks; one
-    // that still reaches the model must not start a Devin agent turn.
+    // Spec §14.C: only primary turns run inside the user's ACP session.
+    // Title/generate requests are answered by session hooks; one that still
+    // reaches the model must not start a Devin agent turn. A compaction request
+    // here is opencode's fallback after the compaction hook left no result: it
+    // runs on a fresh ACP session (invalidated below).
     const kind = headers[HEADER_KIND];
-    if (kind !== undefined && kind !== "primary") {
+    if (kind !== undefined && kind !== "primary" && kind !== "compaction") {
       this.deps.log(`[devin] refusing a "${kind}" model request: only primary turns run through ACP`);
       await writeIgnoringCancel(writer, {
         type: "error",
@@ -495,6 +494,17 @@ export class DevinLanguageModel implements LanguageModelV3 {
       });
       await writeIgnoringCancel(writer, finishPart("other", "error"));
       return;
+    }
+
+    if (kind === "compaction") {
+      // Bounded by the pool (R27): waits for an in-flight turn to finish, up
+      // to its invalidation timeout, then drops the entry so the next acquire
+      // creates a new ACP session that receives the system block and history.
+      try {
+        await this.deps.pool.invalidateSession(key.sessionID);
+      } catch (error) {
+        this.deps.log(`[devin] compaction: invalidating the ACP session failed: ${String(error)}`);
+      }
     }
     // One writer for the whole stream: a restart retry continues the same
     // block ids instead of reusing `text-0` after it was already ended.
@@ -574,7 +584,8 @@ export class DevinLanguageModel implements LanguageModelV3 {
       signal.addEventListener("abort", onAbort, { once: true });
 
       try {
-        const newSession = this.markSession(lease.sessionId);
+        const prompted = promptedSessionsOf(lease.client);
+        const newSession = !prompted.has(lease.sessionId);
         const blocks = this.buildBlocks(options, newSession);
         const promptPromise = lease.client.prompt(lease.sessionId, blocks, {
           signal,
@@ -592,6 +603,9 @@ export class DevinLanguageModel implements LanguageModelV3 {
           return;
         }
 
+        // Marked only once a prompt completed: a failed first prompt leaves
+        // the session unmarked so the next turn still sends system + history.
+        prompted.add(lease.sessionId);
         await turn.close();
         await writer.write(finishPart(mapStopReason(stopReason), stopReason, usage));
         return;
@@ -666,21 +680,13 @@ export class DevinLanguageModel implements LanguageModelV3 {
     }
 
     if (newSession) return toAcpPrompt({ system, messages, firstTurn: true });
-    return toAcpPrompt({ system, messages: newTurnMessages(messages), firstTurn: false });
-  }
-
-  /** Returns true exactly once per ACP session, so the system block is sent first. */
-  private markSession(sessionId: string): boolean {
-    const seen = this.seenSessions.has(sessionId);
-    if (seen) return false;
-
-    this.seenSessions.add(sessionId);
-    while (this.seenSessions.size > MAX_TRACKED_SESSIONS) {
-      const oldest = this.seenSessions.values().next().value;
-      if (oldest === undefined) break;
-      this.seenSessions.delete(oldest);
+    const fresh = newTurnMessages(messages);
+    if (fresh.length === 0) {
+      // Continue/retry with no new user message. Re-sending the last user
+      // message would make Devin redo work (and side effects) it already did.
+      throw new Error("devin provider: no new user message to send to the live ACP session");
     }
-    return true;
+    return toAcpPrompt({ system, messages: fresh, firstTurn: false });
   }
 }
 

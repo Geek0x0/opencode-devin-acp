@@ -313,9 +313,10 @@ describe("applySessionHooks", () => {
     const blocks = pool.prompt.mock.calls[0]![1] as any[];
     expect(blocks[0]).toEqual({ type: "text", text: "Summarize the conversation for a handoff." });
     expect(blocks).toContainEqual({ type: "text", text: "look at this" });
-    // Inline media survives as an image block; a provider `ref` has no bytes Devin can read and is dropped.
+    // Inline media survives as an image block; a provider `ref` has no bytes Devin can read and becomes a placeholder.
     expect(blocks).toContainEqual({ type: "image", mimeType: "image/png", data: "aGVsbG8=", uri: expect.any(String) });
     expect(blocks.filter((block) => block.type === "image")).toHaveLength(1);
+    expect(blocks).toContainEqual({ type: "text", text: "[attachment ref r1] (image/png)" });
     expect(blocks).toContainEqual({ type: "text", text: '[tool bash] {"command":"ls -la"} → README.md' });
     expect(JSON.stringify(blocks)).not.toContain("[tool unknown]");
     expect(input.result).toEqual({ summary: "sum" });

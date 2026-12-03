@@ -8,6 +8,11 @@ const SYSTEM_PREFIX = "[client system context]";
 const TOOL_TEXT_LIMIT = 2000;
 /** Visible suffix so the model can tell the tool text was cut. */
 const TRUNCATION_MARKER = " …[truncated]";
+/**
+ * Internal part type for an attachment Devin cannot read; emitted as its own
+ * text block (not merged with the message's text parts).
+ */
+const ATTACHMENT_PLACEHOLDER = "devin-attachment-placeholder";
 /** Images above this size are sent as embedded resources instead of image blocks. */
 const INLINE_IMAGE_LIMIT = 2 * 1024 * 1024;
 
@@ -330,16 +335,19 @@ function opencodeToolOutput(result: unknown): unknown {
   }
 }
 
-/** opencode `MediaPart` → AI SDK file part, or `undefined` when it has no usable payload. */
-function opencodeMediaPart(part: Record<string, any>): Record<string, unknown> | undefined {
+/**
+ * opencode `MediaPart` → AI SDK file part. Media Devin cannot read (a
+ * provider-side `ref`, or no payload) becomes a visible text placeholder, like
+ * an unreadable local attachment.
+ */
+function opencodeMediaPart(part: Record<string, any>): Record<string, unknown> {
   const media = asRecord(part.media);
   const source = asRecord(media?.source);
-  if (!source) return undefined;
   const mediaType =
-    nonEmptyString(media?.mediaType) ?? nonEmptyString(source.mediaType) ?? "application/octet-stream";
+    nonEmptyString(media?.mediaType) ?? nonEmptyString(source?.mediaType) ?? "application/octet-stream";
   const filename = nonEmptyString(part.filename);
   let data: unknown;
-  switch (source.type) {
+  switch (source?.type) {
     case "bytes":
     case "base64":
       data = source.data;
@@ -347,11 +355,17 @@ function opencodeMediaPart(part: Record<string, any>): Record<string, unknown> |
     case "url":
       data = source.url;
       break;
-    // `ref` points at provider-side storage Devin cannot reach: dropped.
+    case "ref":
+      return {
+        type: ATTACHMENT_PLACEHOLDER,
+        text: `[attachment ref ${nonEmptyString(source.id) ?? "unknown"}] (${mediaType})`,
+      };
     default:
-      return undefined;
+      break;
   }
-  if (data === undefined) return undefined;
+  if (data === undefined || data === null) {
+    return { type: ATTACHMENT_PLACEHOLDER, text: `[attachment ${filename ?? "media"}] (${mediaType})` };
+  }
   return { type: "file", mediaType, data, ...(filename !== undefined ? { filename } : {}) };
 }
 
@@ -390,11 +404,9 @@ export function fromOpencodeMessages(
                 },
           );
           break;
-        case "media": {
-          const file = opencodeMediaPart(part);
-          if (file !== undefined) parts.push(file);
+        case "media":
+          parts.push(opencodeMediaPart(part));
           break;
-        }
         default:
           parts.push(part);
       }
@@ -459,6 +471,10 @@ export function toAcpPrompt(
           if (source) blocks.push(attachmentBlock(source, readAttachment));
           break;
         }
+
+        case ATTACHMENT_PLACEHOLDER:
+          if (typeof record.text === "string") blocks.push({ type: "text", text: record.text });
+          break;
 
         case "tool-call": {
           const toolCallId = nonEmptyString(record.toolCallId);
