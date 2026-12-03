@@ -20,6 +20,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const STDERR_RING_BYTES = 8_192;
 const EXIT_STDERR_CHARS = 200;
 const CLOSE_GRACE_MS = 2_000;
+const EXIT_FALLBACK_MS = 1_000;
 
 type Pending = {
   readonly resolve: (value: unknown) => void;
@@ -61,6 +62,11 @@ export class AcpRpc {
   private started = false;
   private closed = false;
   private exitError: Error | null = null;
+  private exited = false;
+  private exitFinalized = false;
+  private exitCode: number | null = null;
+  private exitSignal: NodeJS.Signals | null = null;
+  private exitFallback: NodeJS.Timeout | null = null;
   private closePromise: Promise<void> | null = null;
 
   private nextId = 1;
@@ -93,6 +99,9 @@ export class AcpRpc {
     // rejects pending requests, so the error only needs to be absorbed.
     child.stdin.on("error", () => {});
     child.on("exit", (code, signal) => this.onExit(code, signal));
+    // `close` fires after stdout/stderr have drained, so it is the event that
+    // carries the complete stderr tail used in the exit rejection message.
+    child.on("close", () => this.finishExit());
     child.on("error", (err) => this.onChildError(err));
   }
 
@@ -159,12 +168,13 @@ export class AcpRpc {
     });
   }
 
+  /**
+   * Fire-and-forget JSON-RPC notification. Never throws: the write is dropped
+   * when the transport is closed, not started, or the child is gone, so
+   * teardown paths (e.g. `AcpClient.cancel` during close) can call it safely.
+   */
   notify(method: string, params: unknown): void {
-    if (this.closed) throw new AcpRpcError("ACP transport is closed", -32002);
-    if (this.exitError) throw this.exitError;
-    if (!this.write({ jsonrpc: "2.0", method, params })) {
-      throw this.exitError ?? new AcpRpcError("ACP transport is not writable", -32002);
-    }
+    this.write({ jsonrpc: "2.0", method, params });
   }
 
   onNotification(fn: (method: string, params: unknown) => void): void {
@@ -283,7 +293,9 @@ export class AcpRpc {
 
     try {
       const result = await this.requestHandler(method, message.params);
-      this.write({ jsonrpc: "2.0", id, result });
+      // JSON.stringify drops `undefined` object values, which would emit a
+      // response with neither `result` nor `error`; normalize to null.
+      this.write({ jsonrpc: "2.0", id, result: result ?? null });
     } catch (err) {
       this.write({
         jsonrpc: "2.0",
@@ -327,20 +339,48 @@ export class AcpRpc {
     return this.stderrRing.slice(-EXIT_STDERR_CHARS).trim();
   }
 
-  private onExit(code: number | null, signal: NodeJS.Signals | null): void {
-    this.stdoutBuffer = "";
+  private buildExitError(): AcpRpcError {
     const tail = this.stderrTail();
     const detail = tail.length > 0 ? `: ${tail}` : "";
-    const error = new AcpRpcError(
-      `ACP child exited (code=${code ?? "null"}, signal=${signal ?? "null"})${detail}`,
+    return new AcpRpcError(
+      `ACP child exited (code=${this.exitCode ?? "null"}, signal=${this.exitSignal ?? "null"})${detail}`,
       -32003,
     );
-    this.exitError = error;
-    this.rejectAll(error);
+  }
+
+  private onExit(code: number | null, signal: NodeJS.Signals | null): void {
+    this.stdoutBuffer = "";
+    this.exited = true;
+    this.exitCode = code;
+    this.exitSignal = signal;
+    // Provisional error so requests issued between `exit` and `close` fail
+    // fast; pending requests are rejected in `finishExit` once stdio drained.
+    this.exitError ??= this.buildExitError();
+    this.exitFallback ??= setTimeout(() => this.finishExit(), EXIT_FALLBACK_MS);
+    this.exitFallback.unref();
+  }
+
+  /**
+   * Finalizes the exit exactly once, after the child's stdio has drained
+   * (`close`) or after a fallback delay. Recomputes the message from the full
+   * stderr ring so the last 200 chars are not truncated by the `exit` event.
+   */
+  private finishExit(): void {
+    if (this.exitFinalized) return;
+    this.exitFinalized = true;
+    if (this.exitFallback) {
+      clearTimeout(this.exitFallback);
+      this.exitFallback = null;
+    }
+    if (this.exited) this.exitError = this.buildExitError();
+    else this.exitError ??= new AcpRpcError("ACP child closed", -32003);
+    this.rejectAll(this.exitError);
   }
 
   private onChildError(err: Error): void {
     this.exitError ??= new AcpRpcError(`ACP child failed: ${err.message}`, -32003, err);
-    this.rejectAll(this.exitError);
+    // After `exit`, wait for `close` (or the fallback timer) so pending
+    // requests get the complete stderr tail; before exit, reject immediately.
+    if (!this.exited) this.rejectAll(this.exitError);
   }
 }

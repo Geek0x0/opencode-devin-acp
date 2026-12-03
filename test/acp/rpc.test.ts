@@ -174,6 +174,63 @@ describe("AcpRpc transport", () => {
     expect((err as Error).message).toContain("timed out after 100ms");
   });
 
+  it("rejects pending requests with stderr written immediately before exit even beyond the ring buffer", async () => {
+    const rpc = createRpc();
+    rpc.start();
+    const marker = "END-OF-STDERR-MARKER";
+
+    const hanging = rejectionOf(rpc.request("hang", {}));
+    await delay(25);
+    const crashing = rejectionOf(rpc.request("crashLarge", { size: 20_000, marker }));
+
+    const hangingErr = await hanging;
+    expect(hangingErr).toBeInstanceOf(AcpRpcError);
+    expect((hangingErr as Error).message).toContain(marker);
+    expect((hangingErr as Error).message).toContain("code=7");
+
+    const crashingErr = await crashing;
+    expect(crashingErr).toBeInstanceOf(AcpRpcError);
+    expect((crashingErr as Error).message).toContain(marker);
+  });
+
+  it("normalizes an inbound handler returning undefined to a null result", async () => {
+    const rpc = createRpc();
+    rpc.onRequest(async () => undefined);
+    rpc.start();
+
+    const result = await rpc.request("askClientNoop", {});
+
+    expect(result).toEqual({ answer: null });
+  });
+
+  it("records inbound client notifications and resolves a waiting case", async () => {
+    const rpc = createRpc();
+    rpc.start();
+
+    const waiting = rpc.request("waitForNotification", { method: "session/cancel" });
+    await delay(25);
+    rpc.notify("session/cancel", { sessionId: "s1" });
+
+    expect(await waiting).toEqual({ method: "session/cancel", params: { sessionId: "s1" } });
+
+    const listed = await rpc.request<{ notifications: Array<{ method: string; params: unknown }> }>(
+      "getNotifications",
+      {},
+    );
+    expect(listed.notifications).toContainEqual({ method: "session/cancel", params: { sessionId: "s1" } });
+  });
+
+  it("notify never throws when the transport is not started or already closed", async () => {
+    const rpc = createRpc();
+
+    expect(() => rpc.notify("session/cancel", { sessionId: "s1" })).not.toThrow();
+
+    rpc.start();
+    await rpc.close();
+
+    expect(() => rpc.notify("session/cancel", { sessionId: "s1" })).not.toThrow();
+  });
+
   it("close rejects pending requests and leaves no live child process", async () => {
     let child: ChildProcessWithoutNullStreams | undefined;
     const rpc = createRpc({ onChild: (spawned) => { child = spawned; } });
