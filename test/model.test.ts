@@ -591,7 +591,7 @@ describe("DevinLanguageModel.doStream request guards", () => {
       }),
     );
 
-    expect(order).toEqual(["acquire", "invalidate", "acquire"]);
+    expect(order).toEqual(["acquire", "invalidate", "acquire", "invalidate"]);
     expect(invalidateSession).toHaveBeenCalledWith("sess-1");
     expect(fresh.prompt.mock.calls[0]![1]).toEqual([
       { type: "text", text: "[client system context]\n\nbe nice" },
@@ -602,6 +602,121 @@ describe("DevinLanguageModel.doStream request guards", () => {
     expect(parts.some((part) => part.type === "error")).toBe(false);
     expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["summary"]);
     expect(finishOf(parts).finishReason).toEqual({ unified: "stop", raw: "end_turn" });
+  });
+
+  it("drops the compaction session so the next primary turn starts fresh with its own system prompt", async () => {
+    const compactor = scriptedClient({
+      stopReason: "end_turn",
+      updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "summary" } }],
+    });
+    const primary = scriptedClient({ stopReason: "end_turn" });
+    const stale = scriptedClient({ stopReason: "end_turn" });
+    // Entry 0 is the pre-compaction live session; each invalidation moves to the next entry.
+    const leases = [leaseFor(stale, "acp-stale"), leaseFor(compactor, "acp-compact"), leaseFor(primary, "acp-primary")];
+    let invalidated = 0;
+    const acquire = vi.fn(async () => leases[Math.min(invalidated, leases.length - 1)]!);
+    // Like the pool: an invalidation drops the entry, so the next acquire is a new session.
+    const invalidateSession = vi.fn(async (_sessionID: string) => {
+      invalidated += 1;
+    });
+    const pool = { acquire, invalidateSession } as unknown as SessionPool;
+    const model = makeModel({ pool });
+    const compactHeaders = {
+      "x-opencode-session": "sess-1",
+      "x-opencode-cwd": "/tmp/work",
+      "x-opencode-kind": "compaction",
+    };
+
+    await collect(
+      model,
+      callOptions({
+        prompt: [
+          { role: "system", content: "summarize everything" },
+          { role: "user", content: [{ type: "text", text: "long history" }] },
+        ],
+        headers: compactHeaders,
+      }),
+    );
+    await collect(
+      model,
+      callOptions({
+        prompt: [
+          { role: "system", content: "primary agent" },
+          { role: "user", content: [{ type: "text", text: "compacted summary" }] },
+          { role: "assistant", content: [{ type: "text", text: "ok" }] },
+          { role: "user", content: [{ type: "text", text: "next task" }] },
+        ],
+        headers: { ...compactHeaders, "x-opencode-kind": "primary" },
+      }),
+    );
+
+    expect(invalidateSession).toHaveBeenCalledTimes(2);
+    expect(stale.prompt).not.toHaveBeenCalled();
+    expect(compactor.prompt).toHaveBeenCalledTimes(1);
+    expect(primary.prompt.mock.calls[0]![1]).toEqual([
+      { type: "text", text: "[client system context]\n\nprimary agent" },
+      { type: "text", text: "compacted summary" },
+      { type: "text", text: "ok" },
+      { type: "text", text: "next task" },
+    ]);
+  });
+
+  it("does not leave a compaction session marked as prompted even if it is handed out again", async () => {
+    // Defense in depth: if the post-compaction drop fails and the pool hands
+    // back the same client + session, the primary turn still sends its system block.
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const { pool, invalidateSession } = poolWith([leaseFor(client, "acp-same")]);
+    invalidateSession.mockRejectedValue(new Error("invalidate failed"));
+    const model = makeModel({ pool });
+
+    await collect(
+      model,
+      callOptions({
+        prompt: [{ role: "user", content: [{ type: "text", text: "history" }] }],
+        headers: { "x-opencode-session": "sess-1", "x-opencode-cwd": "/tmp/work", "x-opencode-kind": "compaction" },
+      }),
+    );
+    await collect(
+      model,
+      callOptions({
+        prompt: [
+          { role: "system", content: "primary agent" },
+          { role: "user", content: [{ type: "text", text: "history" }] },
+          { role: "assistant", content: [{ type: "text", text: "ok" }] },
+          { role: "user", content: [{ type: "text", text: "next" }] },
+        ],
+      }),
+    );
+
+    expect(client.prompt.mock.calls[1]![1][0]).toEqual({
+      type: "text",
+      text: "[client system context]\n\nprimary agent",
+    });
+  });
+
+  it("still runs the compaction turn and logs when invalidating the session fails", async () => {
+    const client = scriptedClient({
+      stopReason: "end_turn",
+      updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "summary" } }],
+    });
+    const { pool, acquire, invalidateSession } = poolWith([leaseFor(client)]);
+    invalidateSession.mockRejectedValue(new Error("invalidate failed"));
+    const log = vi.fn();
+    const model = makeModel({ pool, log });
+
+    const parts = await collect(
+      model,
+      callOptions({
+        headers: { "x-opencode-session": "sess-1", "x-opencode-cwd": "/tmp/work", "x-opencode-kind": "compaction" },
+      }),
+    );
+
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(client.prompt).toHaveBeenCalledTimes(1);
+    expect(parts.some((part) => part.type === "error")).toBe(false);
+    expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta)).toEqual(["summary"]);
+    expect(finishOf(parts).finishReason).toEqual({ unified: "stop", raw: "end_turn" });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("invalidate failed"));
   });
 
   it("fails locally instead of sending an empty prompt to a reused session", async () => {

@@ -548,6 +548,7 @@ export class DevinLanguageModel implements LanguageModelV3 {
       }
 
       usage = undefined;
+      let retrying = false;
       let abortPromise: Promise<void> | undefined;
       let leaseReleased = false;
       const releaseLease = (): void => {
@@ -605,7 +606,8 @@ export class DevinLanguageModel implements LanguageModelV3 {
 
         // Marked only once a prompt completed: a failed first prompt leaves
         // the session unmarked so the next turn still sends system + history.
-        prompted.add(lease.sessionId);
+        // A compaction session is dropped below and never reused.
+        if (kind !== "compaction") prompted.add(lease.sessionId);
         await turn.close();
         await writer.write(finishPart(mapStopReason(stopReason), stopReason, usage));
         return;
@@ -620,6 +622,7 @@ export class DevinLanguageModel implements LanguageModelV3 {
 
         if (isRestartError(error) && attempt === 0) {
           attempt += 1;
+          retrying = true;
           await turn.close();
           continue;
         }
@@ -632,6 +635,16 @@ export class DevinLanguageModel implements LanguageModelV3 {
       } finally {
         signal.removeEventListener("abort", onAbort);
         releaseLease();
+        if (kind === "compaction" && !retrying) {
+          // The compaction session holds opencode's summarizer prompt and the
+          // uncompacted history; drop it so the next primary turn starts a
+          // fresh session with its own system prompt and compacted history.
+          try {
+            await this.deps.pool.invalidateSession(key.sessionID);
+          } catch (error) {
+            this.deps.log(`[devin] compaction: dropping the compaction ACP session failed: ${String(error)}`);
+          }
+        }
       }
     }
   }
