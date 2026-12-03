@@ -162,6 +162,15 @@ function resolveAttachment(part: Record<string, any>): AttachmentSource | undefi
     };
   }
 
+  // `DataContent` also allows a bare `ArrayBuffer`; view it without copying.
+  if (data instanceof ArrayBuffer) {
+    return {
+      inline: new Uint8Array(data),
+      name: nameFromPath(undefined, undefined, filename),
+      mimeType: mediaType,
+    };
+  }
+
   return undefined;
 }
 

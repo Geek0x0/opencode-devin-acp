@@ -148,3 +148,78 @@ All tests use the injected `readAttachment` fake; none touch the disk.
 4. `system` is typed `string[]` per the locked interface but defensively also
    accepts `{text}` objects at runtime, matching the brief's `SystemPart[]`
    wording without changing the signature.
+
+## Fix round 1 — `ArrayBuffer` file data silently dropped
+
+Reviewer finding: `resolveAttachment` handled `URL`, `string`, and `Uint8Array`
+but fell through to `return undefined` for `ArrayBuffer` (a documented AI SDK
+`DataContent` form), and the `case "file"` branch then skipped the part with no
+fallback, losing the attachment silently.
+
+### Change
+
+`src/prompt.ts` — added an `ArrayBuffer` branch after the `Uint8Array` branch in
+`resolveAttachment`:
+
+```ts
+// `DataContent` also allows a bare `ArrayBuffer`; view it without copying.
+if (data instanceof ArrayBuffer) {
+  return {
+    inline: new Uint8Array(data),
+    name: nameFromPath(undefined, undefined, filename),
+    mimeType: mediaType,
+  };
+}
+```
+
+No other behaviour changed: the signature, the `deps.readAttachment` injection,
+text-file `resource_link`, >2MB image → `resource`, truncation, system injection
+and tool folding are untouched. Deferred Minor findings left alone.
+
+### Covering tests added
+
+- `toAcpPrompt attachments > treats ArrayBuffer data as inline bytes instead of dropping the part`
+  — `application/pdf` `ArrayBuffer` yields one `resource` block with a base64
+  `blob` whose decoded length matches the input (previously the part was
+  dropped).
+- `toAcpPrompt attachments > classifies ArrayBuffer image data by mediaType exactly like Uint8Array`
+  — an `ArrayBuffer` `image/png` part yields an `image` block identical to the
+  `Uint8Array` part's block (previously dropped).
+
+### Red phase (real output)
+
+Command: `npx vitest run test/prompt.test.ts`
+
+```
+ RUN  v3.2.7 /home/kshi/workspace/code/opencode-devin-plugin
+
+ ❯ test/prompt.test.ts (17 tests | 2 failed) 11ms
+   …
+   × toAcpPrompt attachments > treats ArrayBuffer data as inline bytes instead of dropping the part 4ms
+     → expected [] to have a length of 1 but got +0
+   × toAcpPrompt attachments > classifies ArrayBuffer image data by mediaType exactly like Uint8Array 0ms
+     → expected [] to have a length of 2 but got +1
+ Test Files  1 failed (1)
+      Tests  2 failed | 15 passed (17)
+```
+
+### Green phase (real output)
+
+Command: `npx vitest run test/prompt.test.ts`
+
+```
+ RUN  v3.2.7 /home/kshi/workspace/code/opencode-devin-plugin
+
+ ✓ test/prompt.test.ts (17 tests) 7ms
+
+ Test Files  1 passed (1)
+      Tests  17 passed (17)
+```
+
+Command: `npx tsc --noEmit`
+
+```
+tsc_exit=0
+```
+
+(no output; clean)

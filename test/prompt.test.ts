@@ -178,6 +178,61 @@ describe("toAcpPrompt attachments", () => {
     expect(base64Length(block.resource.blob)).toBe(bytes.length);
   });
 
+  it("treats ArrayBuffer data as inline bytes instead of dropping the part", () => {
+    const bytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]);
+
+    const blocks = toAcpPrompt({
+      system: [],
+      firstTurn: false,
+      messages: [
+        {
+          role: "user",
+          parts: [
+            {
+              type: "file",
+              data: bytes.buffer.slice(0) as ArrayBuffer,
+              mediaType: "application/pdf",
+              filename: "doc.pdf",
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(blocks).toHaveLength(1);
+    const block = blocks[0] as any;
+    expect(block.type).toBe("resource");
+    expect(block.resource.mimeType).toBe("application/pdf");
+    expect(typeof block.resource.blob).toBe("string");
+    expect(base64Length(block.resource.blob)).toBe(bytes.length);
+  });
+
+  it("classifies ArrayBuffer image data by mediaType exactly like Uint8Array", () => {
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+
+    const blocks = toAcpPrompt({
+      system: [],
+      firstTurn: false,
+      messages: [
+        {
+          role: "user",
+          parts: [
+            { type: "file", data: bytes, mediaType: "image/png", filename: "view.png" },
+            { type: "file", data: bytes.buffer.slice(0) as ArrayBuffer, mediaType: "image/png", filename: "buffer.png" },
+          ],
+        },
+      ],
+    });
+
+    expect(blocks).toHaveLength(2);
+    const [fromBytes, fromBuffer] = blocks as any[];
+    expect(fromBytes.type).toBe("image");
+    expect(fromBuffer.type).toBe("image");
+    expect(fromBuffer.mimeType).toBe("image/png");
+    expect(fromBuffer.data).toBe(fromBytes.data);
+    expect(base64Length(fromBuffer.data)).toBe(bytes.length);
+  });
+
   it("degrades to a path text block when the attachment cannot be read", () => {
     const blocks = toAcpPrompt(
       {
