@@ -31,6 +31,8 @@ const PERMISSION_TURN_TIMEOUT_MS = 240_000;
 /** Spec §10: abort must leave no child process within 3 s. */
 const ABORT_SHUTDOWN_MS = 3_000;
 const OPENCODE_SESSION = "ses_devin_e2e";
+/** Dedicated pool key so the abort case always owns the child it asserts on. */
+const ABORT_SESSION = "ses_devin_e2e_abort";
 
 type PermissionCall = {
   sessionID: string;
@@ -210,6 +212,11 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
   it(
     "aborts a running turn and leaves no devin acp child",
     async () => {
+      // Earlier cases may have left an idle child behind, and vitest may run
+      // this file's cases in any order: this case uses its own session (pool
+      // key) and only asserts over children spawned by it.
+      const startChildren = children.length;
+      const startLive = capturedPool?.liveCount ?? 0;
       const controller = new AbortController();
       const { stream } = await model.doStream({
         prompt: [
@@ -224,7 +231,7 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
           },
         ],
         headers: {
-          "x-opencode-session": OPENCODE_SESSION,
+          "x-opencode-session": ABORT_SESSION,
           "x-opencode-agent": "build",
           "x-opencode-cwd": sessionDir,
         },
@@ -232,9 +239,13 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
       });
 
       const reader = stream.getReader();
+      let abortAt = 0;
       try {
         await waitUntil(
-          () => capturedPool !== undefined && capturedPool.liveCount > 0 && children.length > 0,
+          () =>
+            capturedPool !== undefined &&
+            capturedPool.liveCount > 0 &&
+            children.length > startChildren,
           ABORT_TURN_TIMEOUT_MS,
           "the devin acp child to start",
         );
@@ -249,6 +260,12 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
           throw error instanceof Error ? error : new Error(String(error));
         }
 
+        // Measure the shutdown from the abort itself. The drain below awaits
+        // `abortTurn()` -> `invalidateSession` -> `client.close()` ->
+        // `rpc.close()` -> child exit, so when `read()` reports `done` the
+        // children are already gone; polling `liveCount` afterwards would be a
+        // no-op and a slow close could never fail the bound.
+        abortAt = Date.now();
         controller.abort();
         for (;;) {
           const { done } = await reader.read();
@@ -258,19 +275,26 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
         await reader.cancel().catch(() => {});
       }
 
-      const deadline = Date.now() + ABORT_SHUTDOWN_MS;
+      const owned = children.slice(startChildren);
+      const deadline = abortAt + ABORT_SHUTDOWN_MS;
       while (
         Date.now() < deadline &&
-        ((capturedPool?.liveCount ?? 0) > 0 || children.some(childAlive))
+        ((capturedPool?.liveCount ?? 0) > startLive || owned.some(childAlive))
       ) {
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
 
-      const strayPids = children.filter(childAlive).map((child) => child.pid);
+      const elapsed = Date.now() - abortAt;
+      const strayPids = owned.filter(childAlive).map((child) => child.pid);
+      console.log(`[devin-e2e] abort shutdown ${elapsed}ms (bound ${ABORT_SHUTDOWN_MS}ms)`);
+      expect(
+        elapsed,
+        `abort shutdown took ${elapsed}ms, over the ${ABORT_SHUTDOWN_MS}ms bound; running pids=${JSON.stringify(strayPids)}; plugin logs:\n${logs.join("\n")}`,
+      ).toBeLessThanOrEqual(ABORT_SHUTDOWN_MS);
       expect(
         capturedPool?.liveCount,
-        `pool still has live entries; running pids=${JSON.stringify(strayPids)}; plugin logs:\n${logs.join("\n")}`,
-      ).toBe(0);
+        `pool has ${capturedPool?.liveCount} live entries after abort, baseline ${startLive}; running pids=${JSON.stringify(strayPids)}; plugin logs:\n${logs.join("\n")}`,
+      ).toBe(startLive);
       expect(
         strayPids,
         `devin acp children still running after abort; plugin logs:\n${logs.join("\n")}`,
@@ -302,15 +326,16 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
 
       // The prompt must exercise the bridge on the target: the ACP session
       // defaults to `accept-edits`, so only Exec / out-of-workspace writes
-      // raise a request, and it must name the outside directory.
+      // raise a request, and it must name the artifact path itself (not just
+      // the directory, which an `ls`/`stat` would satisfy).
       const targeted = permissionCalls.find(
         (call) =>
           (call.action === "bash" || call.action === "edit") &&
-          call.resources.some((resource) => resource.includes(outsideDir)),
+          call.resources.some((resource) => resource.includes(artifactPath)),
       );
       expect(
         targeted,
-        `no bash/edit permission request targeted ${outsideDir}; captured ${JSON.stringify(permissionCalls)}; plugin logs:\n${logs.join("\n")}`,
+        `no bash/edit permission request targeted ${artifactPath}; captured ${JSON.stringify(permissionCalls)}; plugin logs:\n${logs.join("\n")}`,
       ).toBeDefined();
       // Only outcome assertion: whether Devin continued or aborted the turn
       // after the rejection, the target must not exist.

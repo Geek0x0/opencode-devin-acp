@@ -55,10 +55,11 @@ npm run build
 ```
 
 Add the plugin to `opencode.jsonc`. `options.settings` is the **bootstrap**
-settings layer: it is read while the plugin loads, before any model call, and is
-where `binary`, `modelsTTLms`, `maxProcesses`, `idleTTLms` and `cloud` must be
-set so they take effect before the catalog loads and the pool is created. Use
-the local path (or the published package name) in `package`:
+settings layer: it is read while the plugin loads, before any model call.
+`modelsTTLms`, `maxProcesses` and `idleTTLms` must be set there to take effect;
+`binary` set there is used for the catalog load, and `binary` / `cloud` for the
+pool, until the runtime layer overrides them. Use the local path (or the
+published package name) in `package`:
 
 ```jsonc
 {
@@ -102,23 +103,25 @@ readable during plugin `setup`:
 
 | Layer | Where | When it is read | Keys |
 |---|---|---|---|
-| Bootstrap | `plugins[].options.settings` | plugin setup, before any model call | `binary`, `modelsTTLms`, `maxProcesses`, `idleTTLms`, `cloud` (other keys are accepted too) |
-| Runtime | `providers.devin.settings` | `sdk` hook, on the first model call | `permissionMode`, `sessionMode`, `sandbox`, `extraArgs`, `processModel` |
+| Bootstrap | `plugins[].options.settings` | plugin setup, before any model call | `modelsTTLms`, `maxProcesses`, `idleTTLms`; also `binary` and `cloud` when the runtime layer leaves them unset (other keys are accepted too) |
+| Runtime | `providers.devin.settings` | `sdk` hook, on the first model call | `binary`, `permissionMode`, `sessionMode`, `sandbox`, `extraArgs`, `processModel`, `cloud` |
 
 For the runtime keys (`binary`, `permissionMode`, `sessionMode`, `sandbox`,
 `extraArgs`, `processModel`) a runtime value wins per key over the bootstrap
 value. A single `[devin] providers.devin.settings override the plugin bootstrap
 settings` log line (it names the differing keys) records the first
-disagreement. `maxProcesses`, `idleTTLms` and `modelsTTLms` are bootstrap-only:
-the pool and the catalog timer read the values resolved during setup, so a
-runtime value for them does not take effect. The pool also captures the
-spawn-relevant settings when it is created; changing one of them later logs
-`ignoring provider settings change (...)` and requires a plugin reload, because
-one pool keeps the `maxProcesses` bound.
+disagreement. `cloud` is also read from the runtime layer when the pool is
+created and forwarded as `--cloud`, but it is not one of the logged keys: a
+runtime `cloud` override is applied silently. `maxProcesses`, `idleTTLms` and
+`modelsTTLms` are bootstrap-only: the pool and the catalog timer read the
+values resolved during setup, so a runtime value for them does not take effect.
+The pool also captures the spawn-relevant settings when it is created; changing
+one of them later logs `ignoring provider settings change (...)` and requires a
+plugin reload, because one pool keeps the `maxProcesses` bound.
 
 | Key | Default | Layer | Meaning |
 |---|---|---|---|
-| `binary` | `"devin"` | bootstrap | `devin` on `PATH` or an absolute path. `DEVIN_BIN` wins over this key. |
+| `binary` | `"devin"` | bootstrap + runtime | `devin` on `PATH` or an absolute path. The bootstrap value builds the `devin models list` catalog command; the runtime value is used for spawned `devin acp` processes. `DEVIN_BIN` wins over both. |
 | `permissionMode` | `"normal"` | runtime | Global CLI flag (`--permission-mode`). It does not control the ACP session mode; see below. |
 | `sessionMode` | `"accept-edits"` | runtime | ACP session mode applied after `session/new`: `accept-edits`, `smart`, `ask`, `plan`, `bypass`. |
 | `sandbox` | `false` | runtime | Adds `--sandbox` to the child argv. |
@@ -127,7 +130,7 @@ one pool keeps the `maxProcesses` bound.
 | `maxProcesses` | `8` | bootstrap | Upper bound on live `devin acp` child processes. |
 | `idleTTLms` | `1800000` (30 min) | bootstrap | Idle process reaper. Non-positive or non-finite values fall back to the default. |
 | `extraArgs` | `[]` | runtime | Extra argv appended verbatim after the `acp` subcommand. |
-| `cloud` | `false` | bootstrap | Adds `--cloud`. Devin Cloud is a pass-through flag, not a supported feature of this release. |
+| `cloud` | `false` | bootstrap + runtime | Adds `--cloud`; the value is read at pool creation from the runtime layer and is not included in the override log. Devin Cloud is a pass-through flag, not a supported feature of this release. |
 
 Environment variables:
 
@@ -233,8 +236,9 @@ npm run test:e2e    # DEVIN_E2E=1 vitest run test/e2e
 
 It drives the real plugin wiring and makes three turns:
 
-1. a long-running prompt that is aborted mid-turn; within 3 s the pool reports
-   no live entry and every spawned `devin acp` child has exited;
+1. a long-running prompt that is aborted mid-turn; the test measures from the
+   abort call and fails if the pool still reports a live entry or any spawned
+   `devin acp` child has not exited within 3 s;
 2. a read-only prompt that must stream non-empty text;
 3. a shell command that writes outside the session workspace, which must raise a
    permission request targeting that path; the test rejects it and asserts that
