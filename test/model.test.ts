@@ -532,6 +532,31 @@ describe("DevinLanguageModel.doStream early abort", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("keeps the released entry reusable after a pre-prompt abort", async () => {
+    const controller = new AbortController();
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const lease = leaseFor(client);
+    const acquire = vi.fn(async () => {
+      // Abort lands in the same tick the lease is handed out.
+      controller.abort();
+      return lease;
+    });
+    const invalidateSession = vi.fn(async () => {});
+    const pool = { acquire, invalidateSession } as unknown as SessionPool;
+    const model = makeModel({ pool });
+
+    const first = await collect(model, callOptions({ abortSignal: controller.signal }));
+    expect(finishOf(first).finishReason.unified).toBe("other");
+    expect(client.prompt).not.toHaveBeenCalled();
+    // Nothing ran in the session, so the entry is released, not killed.
+    expect(invalidateSession).not.toHaveBeenCalled();
+
+    const second = await collect(model, callOptions());
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(client.prompt).toHaveBeenCalledTimes(1);
+    expect(finishOf(second).finishReason.unified).toBe("stop");
+  });
 });
 
 describe("DevinLanguageModel.doStream request guards", () => {

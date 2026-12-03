@@ -9,6 +9,7 @@ import type {
 import type { Lease, SessionPool } from "./acp/pool.js";
 import { resolveSettings } from "./config.js";
 import { toAcpPrompt } from "./prompt.js";
+import { AcpRestartError } from "./types.js";
 import type { AcpStopReason, AcpUpdate, AcpUsage, DevinSettings, ModelInfo, PoolKey } from "./types.js";
 
 const HEADER_SESSION = "x-opencode-session";
@@ -658,7 +659,16 @@ export class DevinLanguageModel implements LanguageModelV3 {
 
         turn.disable();
         await turn.close();
-        await writer.write({ type: "error", error });
+        // A crash after a streamed part is surfaced with a message that does
+        // not promise a replay the code will not perform.
+        const surfaced =
+          isRestartError(error) && turn.emitted > 0
+            ? new AcpRestartError(
+                "Devin ACP process crashed after streaming began; the turn ended without replay",
+                { cause: error },
+              )
+            : error;
+        await writer.write({ type: "error", error: surfaced });
         await writer.write(finishPart("other", "error"));
         return;
       } finally {
