@@ -1,4 +1,4 @@
-# opencode-devin-plugin
+# opencode-devin-acp
 
 Use [Devin](https://devin.ai) as a provider inside opencode. The plugin registers
 a `devin` provider whose models are backed by long-lived `devin acp` child
@@ -49,23 +49,50 @@ this plugin is not that. Choose a plain model provider instead.
 
 ## Install
 
-```sh
-npm install
-npm run build
-```
-
-Add the plugin to `opencode.jsonc`. `options.settings` is the **bootstrap**
-settings layer: it is read while the plugin loads, before any model call.
-`modelsTTLms`, `maxProcesses` and `idleTTLms` must be set there to take effect;
-`binary` set there is used for the catalog load, and `binary` / `cloud` for the
-pool, until the runtime layer overrides them. Use the local path (or the
-published package name) in `package`:
+### From npm
 
 ```jsonc
 {
   "plugins": [
     {
-      "package": "/absolute/path/to/opencode-devin-plugin",
+      "package": "opencode-devin-acp@0.1.3",
+      "options": { "settings": { "binary": "devin" } }
+    }
+  ],
+  "providers": {
+    "devin": {
+      "name": "Devin",
+      "models": {},
+      "settings": { "permissionMode": "normal", "sessionMode": "accept-edits" }
+    }
+  }
+}
+```
+
+### From a local checkout
+
+This package ships only `dist/`, which is not in git, so build it first:
+
+```sh
+git clone https://github.com/<you>/opencode-devin-plugin
+cd opencode-devin-plugin && npm ci && npm run build
+```
+
+Then use that directory as the plugin `package` instead of the npm name.
+
+### Settings
+
+`options.settings` is the **bootstrap** settings layer: it is read while the
+plugin loads, before any model call. `modelsTTLms`, `maxProcesses` and
+`idleTTLms` must be set there to take effect; `binary` set there is used for
+the catalog load, and `binary` / `cloud` for the pool, until the runtime layer
+overrides them.
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-devin-acp@0.1.3",
       "options": {
         "settings": {
           "binary": "devin",

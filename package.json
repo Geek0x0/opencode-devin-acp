@@ -1,6 +1,6 @@
 {
-  "name": "opencode-devin-plugin",
-  "version": "0.1.0",
+  "name": "opencode-devin-acp",
+  "version": "0.1.3",
   "description": "Expose Devin (via its ACP server) as an opencode provider",
   "type": "module",
   "main": "dist/index.js",
