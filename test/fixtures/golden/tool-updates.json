@@ -1,0 +1,64 @@
+{
+  "stopReason": "end_turn",
+  "updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "t1",
+      "title": "Ran ls",
+      "kind": "execute",
+      "rawInput": { "command": "ls" },
+      "_meta": { "cognition.ai/inferenceToolName": "exec" }
+    },
+    { "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "in_progress" },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "t1",
+      "status": "completed",
+      "content": [{ "type": "content", "content": { "type": "text", "text": "a.txt" } }]
+    },
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "t2",
+      "title": "Ran false",
+      "kind": "execute",
+      "rawInput": { "command": "false" },
+      "_meta": { "cognition.ai/inferenceToolName": "exec" }
+    },
+    { "sessionUpdate": "tool_call_update", "toolCallId": "t2", "status": "pending" },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "t2",
+      "status": "failed",
+      "content": [{ "type": "content", "content": { "type": "text", "text": "boom" } }]
+    }
+  ],
+  "expected": [
+    { "type": "tool-input-start", "id": "t1", "toolName": "exec", "providerExecuted": true },
+    { "type": "tool-input-delta", "id": "t1", "delta": "{\"command\":\"ls\"}" },
+    { "type": "tool-input-end", "id": "t1" },
+    {
+      "type": "tool-call",
+      "toolCallId": "t1",
+      "toolName": "exec",
+      "input": "{\"command\":\"ls\"}",
+      "providerExecuted": true
+    },
+    { "type": "tool-result", "toolCallId": "t1", "toolName": "exec", "result": "a.txt" },
+    { "type": "tool-input-start", "id": "t2", "toolName": "exec", "providerExecuted": true },
+    { "type": "tool-input-delta", "id": "t2", "delta": "{\"command\":\"false\"}" },
+    { "type": "tool-input-end", "id": "t2" },
+    {
+      "type": "tool-call",
+      "toolCallId": "t2",
+      "toolName": "exec",
+      "input": "{\"command\":\"false\"}",
+      "providerExecuted": true
+    },
+    { "type": "tool-result", "toolCallId": "t2", "toolName": "exec", "result": { "error": "boom" }, "isError": true },
+    {
+      "type": "finish",
+      "usage": { "inputTokens": {}, "outputTokens": {} },
+      "finishReason": { "unified": "stop", "raw": "end_turn" }
+    }
+  ]
+}

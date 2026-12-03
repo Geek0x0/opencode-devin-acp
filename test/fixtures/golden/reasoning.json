@@ -1,0 +1,24 @@
+{
+  "stopReason": "end_turn",
+  "updates": [
+    {
+      "sessionUpdate": "agent_thought_chunk",
+      "content": { "type": "text", "text": "Think" }
+    },
+    {
+      "sessionUpdate": "agent_thought_chunk",
+      "content": { "type": "text", "text": "ing" }
+    }
+  ],
+  "expected": [
+    { "type": "reasoning-start", "id": "reasoning-0" },
+    { "type": "reasoning-delta", "id": "reasoning-0", "delta": "Think" },
+    { "type": "reasoning-delta", "id": "reasoning-0", "delta": "ing" },
+    { "type": "reasoning-end", "id": "reasoning-0" },
+    {
+      "type": "finish",
+      "usage": { "inputTokens": {}, "outputTokens": {} },
+      "finishReason": { "unified": "stop", "raw": "end_turn" }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "stopReason": "end_turn",
+  "updates": [
+    {
+      "sessionUpdate": "plan",
+      "entries": [
+        { "content": "Inspect repo", "status": "pending", "priority": "high" },
+        { "content": "Patch file", "status": "pending", "priority": "medium" }
+      ]
+    }
+  ],
+  "expected": [
+    { "type": "reasoning-start", "id": "reasoning-0" },
+    { "type": "reasoning-delta", "id": "reasoning-0", "delta": "[plan] Inspect repo\n[plan] Patch file" },
+    { "type": "reasoning-end", "id": "reasoning-0" },
+    {
+      "type": "finish",
+      "usage": { "inputTokens": {}, "outputTokens": {} },
+      "finishReason": { "unified": "stop", "raw": "end_turn" }
+    }
+  ]
+}

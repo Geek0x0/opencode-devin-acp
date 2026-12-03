@@ -1,0 +1,28 @@
+{
+  "stopReason": "end_turn",
+  "usage": {
+    "totalTokens": 46117,
+    "inputTokens": 46059,
+    "outputTokens": 58,
+    "cachedReadTokens": 43575
+  },
+  "updates": [
+    {
+      "sessionUpdate": "agent_message_chunk",
+      "content": { "type": "text", "text": "ok" }
+    }
+  ],
+  "expected": [
+    { "type": "text-start", "id": "text-0" },
+    { "type": "text-delta", "id": "text-0", "delta": "ok" },
+    { "type": "text-end", "id": "text-0" },
+    {
+      "type": "finish",
+      "usage": {
+        "inputTokens": { "total": 46059, "noCache": 2484, "cacheRead": 43575 },
+        "outputTokens": { "total": 58 }
+      },
+      "finishReason": { "unified": "stop", "raw": "end_turn" }
+    }
+  ]
+}

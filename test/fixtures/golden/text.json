@@ -1,0 +1,24 @@
+{
+  "stopReason": "end_turn",
+  "updates": [
+    {
+      "sessionUpdate": "agent_message_chunk",
+      "content": { "type": "text", "text": "Hel" }
+    },
+    {
+      "sessionUpdate": "agent_message_chunk",
+      "content": { "type": "text", "text": "lo" }
+    }
+  ],
+  "expected": [
+    { "type": "text-start", "id": "text-0" },
+    { "type": "text-delta", "id": "text-0", "delta": "Hel" },
+    { "type": "text-delta", "id": "text-0", "delta": "lo" },
+    { "type": "text-end", "id": "text-0" },
+    {
+      "type": "finish",
+      "usage": { "inputTokens": {}, "outputTokens": {} },
+      "finishReason": { "unified": "stop", "raw": "end_turn" }
+    }
+  ]
+}
