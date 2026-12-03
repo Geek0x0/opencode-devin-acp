@@ -101,10 +101,18 @@ function mapUsage(usage: AcpUsage | undefined): LanguageModelV3Usage {
   const cachedRead = numberOrUndefined(usage?.cachedReadTokens);
   const cachedWrite = numberOrUndefined(usage?.cachedWriteTokens);
   const output = numberOrUndefined(usage?.outputTokens);
+  const noCache =
+    input === undefined
+      ? undefined
+      : cachedRead === undefined
+        ? input
+        : input - cachedRead >= 0
+          ? input - cachedRead
+          : undefined;
   return {
     inputTokens: {
       total: input,
-      noCache: input !== undefined && cachedRead !== undefined ? Math.max(0, input - cachedRead) : undefined,
+      noCache,
       cacheRead: cachedRead,
       cacheWrite: cachedWrite,
     },
@@ -192,7 +200,10 @@ function effectiveSettings(deps: DevinLanguageModelDeps): DevinSettings {
   const hookOptions = deps.hookOptions;
   if (!hookOptions || Object.keys(hookOptions).length === 0) return deps.settings;
 
-  const resolved = resolveSettings(hookOptions, deps.env ?? process.env);
+  // Overlay per key so bootstrap-only values (binary, maxProcesses, TTLs, …)
+  // survive while runtime hook options win where both set the same key.
+  const merged = { ...deps.settings, ...hookOptions };
+  const resolved = resolveSettings(merged, deps.env ?? process.env);
   if (!isSameSettings(resolved, deps.settings) && !settingsWarned.has(deps.log)) {
     settingsWarned.add(deps.log);
     deps.log("[devin] providers.devin.settings override the plugin bootstrap settings");
@@ -264,14 +275,20 @@ class TurnWriter {
       this.textId = null;
     }
     this.emit(parts);
-    await this.chain;
+    await this.chain.catch(() => {});
   }
 
   private emit(parts: LanguageModelV3StreamPart[]): void {
     if (parts.length === 0) return;
-    this.chain = this.chain.then(async () => {
-      for (const part of parts) await this.writer.write(part);
-    });
+    this.chain = this.chain
+      .then(async () => {
+        for (const part of parts) await this.writer.write(part);
+      })
+      // A consumer cancel rejects every later write; absorb it here so the
+      // chain never carries an unhandled rejection.
+      .catch(() => {
+        this.disabled = true;
+      });
   }
 
   private text(delta: string): void {
@@ -426,9 +443,16 @@ export class DevinLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
     writer: WritableStreamDefaultWriter<LanguageModelV3StreamPart>,
   ): Promise<void> {
-    const signal = options.abortSignal;
-    if (signal?.aborted) {
-      await writer.write(finishPart("other", "aborted"));
+    // opencode 2.4.3 does not set `abortSignal`; on user abort it cancels the
+    // readable reader instead. Derive an internal abort from that cancellation
+    // and combine it with any host-provided signal.
+    const internal = new AbortController();
+    writer.closed.catch(() => internal.abort());
+    const signal = options.abortSignal
+      ? AbortSignal.any([options.abortSignal, internal.signal])
+      : internal.signal;
+    if (signal.aborted) {
+      await writeIgnoringCancel(writer, finishPart("other", "aborted"));
       return;
     }
 
@@ -450,21 +474,29 @@ export class DevinLanguageModel implements LanguageModelV3 {
       }
 
       let usage: AcpUsage | undefined;
-      let cancelled = false;
+      let abortPromise: Promise<void> | undefined;
 
-      const cancel = async (): Promise<void> => {
-        if (cancelled) return;
-        cancelled = true;
-        try {
-          await lease.client.cancel(lease.sessionId);
-        } catch {
-          // Cancellation is best effort; the stream still closes locally.
-        }
+      const abortTurn = (): Promise<void> => {
+        abortPromise ??= (async () => {
+          try {
+            await lease.client.cancel(lease.sessionId);
+          } catch {
+            // Cancellation is best effort; the stream still closes locally.
+          }
+          try {
+            // Drop the entry instead of releasing it back for reuse while the
+            // abandoned turn may still be streaming inside the ACP session.
+            await this.deps.pool.invalidateSession(lease.key.sessionID);
+          } catch {
+            // The lease release below still returns the entry to the pool.
+          }
+        })();
+        return abortPromise;
       };
       const onAbort = (): void => {
-        void cancel();
+        void abortTurn();
       };
-      signal?.addEventListener("abort", onAbort, { once: true });
+      signal.addEventListener("abort", onAbort, { once: true });
 
       try {
         const firstTurn = this.markSession(lease.sessionId);
@@ -479,22 +511,23 @@ export class DevinLanguageModel implements LanguageModelV3 {
 
         const stopReason = await raceAbort(promptPromise, signal);
         turn.disable();
-        await turn.close();
 
         if (stopReason === ABORTED) {
-          await cancel();
-          await writer.write(finishPart("other", "aborted"));
+          await abortTurn();
+          await turn.close();
+          await writeIgnoringCancel(writer, finishPart("other", "aborted"));
           return;
         }
 
+        await turn.close();
         await writer.write(finishPart(mapStopReason(stopReason), stopReason, usage));
         return;
       } catch (error) {
-        if (signal?.aborted || isAbortError(error)) {
+        if (signal.aborted || isAbortError(error)) {
           turn.disable();
-          await cancel();
+          await abortTurn();
           await turn.close();
-          await writer.write(finishPart("other", "aborted"));
+          await writeIgnoringCancel(writer, finishPart("other", "aborted"));
           return;
         }
 
@@ -510,7 +543,7 @@ export class DevinLanguageModel implements LanguageModelV3 {
         await writer.write(finishPart("other", "error"));
         return;
       } finally {
-        signal?.removeEventListener("abort", onAbort);
+        signal.removeEventListener("abort", onAbort);
         lease.release();
       }
     }
@@ -559,6 +592,17 @@ export class DevinLanguageModel implements LanguageModelV3 {
       this.seenSessions.delete(oldest);
     }
     return true;
+  }
+}
+
+async function writeIgnoringCancel(
+  writer: WritableStreamDefaultWriter<LanguageModelV3StreamPart>,
+  part: LanguageModelV3StreamPart,
+): Promise<void> {
+  try {
+    await writer.write(part);
+  } catch {
+    // The consumer cancelled the stream; there is no reader left to observe it.
   }
 }
 

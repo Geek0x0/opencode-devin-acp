@@ -90,8 +90,8 @@ export function createPlugin(deps: PluginDeps = {}): OpenCodePlugin.Plugin {
           await ctx.aisdk.hook(
             "sdk",
             createSdkHook({
-              // TODO(task-7): return DevinLanguageModel once the ACP pool exists.
-              createModel: (modelID: string) => {
+              // TODO(task-10): return DevinLanguageModel once the ACP pool exists.
+              createModel: (modelID: string, _options?: Record<string, unknown>) => {
                 throw new Error(`devin language model is not wired yet (${modelID})`);
               },
             }),

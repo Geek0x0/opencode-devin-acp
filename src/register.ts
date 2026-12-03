@@ -123,22 +123,23 @@ export function registerProvider(
   editor.add({ info: providerInfo(), models });
 }
 
-export type SdkHookEvent = { package: string; sdk?: unknown };
+export type SdkHookEvent = { package: string; options?: Record<string, unknown>; sdk?: unknown };
 
 export type CreateSdkHookDeps = {
   /** Task 7 replaces the placeholder with `DevinLanguageModel`. */
-  createModel: (modelID: string) => LanguageModelV3;
+  createModel: (modelID: string, options?: Record<string, unknown>) => LanguageModelV3;
 };
 
 /**
  * Scoped `sdk` hook. Stage 0: opencode strips the `aisdk:` prefix before the
- * hook runs, so the match is `evt.package === "devin"`.
+ * hook runs, so the match is `evt.package === "devin"`. The event's `options`
+ * is the runtime `providers.devin.settings` layer and is handed to the model.
  */
 export function createSdkHook(deps: CreateSdkHookDeps): (event: SdkHookEvent) => void {
   return (event: SdkHookEvent): void => {
     if (event.package !== PROVIDER_ID) return;
     event.sdk = {
-      languageModel: (modelID: string): LanguageModelV3 => deps.createModel(modelID),
+      languageModel: (modelID: string): LanguageModelV3 => deps.createModel(modelID, event.options),
     };
   };
 }

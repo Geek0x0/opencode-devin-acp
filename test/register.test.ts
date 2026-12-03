@@ -4,7 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 import type { LanguageModelV3 } from "@ai-sdk/provider";
 import type { ProviderEditor } from "@opencode/plugin/promise/provider";
 import { parseCatalog } from "../src/models.js";
-import { createSdkHook, defaultSettings, registerProvider } from "../src/register.js";
+import { DevinLanguageModel } from "../src/model.js";
+import { createSdkHook, defaultSettings, registerProvider, type SdkHookEvent } from "../src/register.js";
+import type { SessionPool } from "../src/acp/pool.js";
 import type { Catalog, ModelInfo } from "../src/types.js";
 
 const FIXTURES = new URL("./fixtures/", import.meta.url);
@@ -175,7 +177,37 @@ describe("createSdkHook", () => {
     expect(event.sdk).toBeDefined();
     const sdk = event.sdk as { languageModel(modelID: string): unknown };
     expect(sdk.languageModel("swe-2-1-high")).toBe(sentinel);
-    expect(createModel).toHaveBeenCalledWith("swe-2-1-high");
+    expect(createModel).toHaveBeenCalledWith("swe-2-1-high", undefined);
+  });
+
+  it("passes event.options into the model's resolved settings", () => {
+    const pool = {
+      acquire: vi.fn(),
+      invalidateSession: vi.fn(async (_sessionID: string) => {}),
+    } as unknown as SessionPool;
+    const hook = createSdkHook({
+      createModel: (modelID, options) =>
+        new DevinLanguageModel({
+          pool,
+          modelInfo: {
+            modelID,
+            name: modelID,
+            family: "test",
+            limit: { context: 1_000, output: 1_000 },
+            cost: { input: 0, output: 0, cache: { read: 0 } },
+          },
+          settings: { ...defaultSettings(), permissionMode: "normal" },
+          hookOptions: options,
+          resolveAgent: () => ({}),
+          log: () => {},
+        }),
+    });
+    const event: SdkHookEvent = { package: "devin", options: { permissionMode: "smart" } };
+
+    hook(event);
+
+    const sdk = event.sdk as { languageModel(modelID: string): DevinLanguageModel };
+    expect(sdk.languageModel("swe-2-1-high").settings.permissionMode).toBe("smart");
   });
 });
 
