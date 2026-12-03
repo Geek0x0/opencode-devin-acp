@@ -236,8 +236,14 @@ class TurnWriter {
   private readonly closedTools = new Set<string>();
   private chain: Promise<void> = Promise.resolve();
   private disabled = false;
+  private emittedParts = 0;
 
   constructor(private readonly writer: WritableStreamDefaultWriter<LanguageModelV3StreamPart>) {}
+
+  /** Parts queued for the consumer so far (across every attempt). */
+  get emitted(): number {
+    return this.emittedParts;
+  }
 
   update(update: AcpUpdate): void {
     if (this.disabled) return;
@@ -286,12 +292,27 @@ class TurnWriter {
       parts.push({ type: "text-end", id: this.textId });
       this.textId = null;
     }
+    // A tool still running when the turn ends (crash, abort, end_turn) gets a
+    // synthetic error result so consumers pairing calls with results never
+    // wait for one that cannot arrive.
+    for (const [toolCallId, toolName] of this.toolNames) {
+      if (this.closedTools.has(toolCallId)) continue;
+      this.closedTools.add(toolCallId);
+      parts.push({
+        type: "tool-result",
+        toolCallId,
+        toolName,
+        result: { error: "turn ended before the tool completed" },
+        isError: true,
+      });
+    }
     this.emit(parts);
     await this.chain.catch(() => {});
   }
 
   private emit(parts: LanguageModelV3StreamPart[]): void {
     if (parts.length === 0) return;
+    this.emittedParts += parts.length;
     this.chain = this.chain
       .then(async () => {
         for (const part of parts) await this.writer.write(part);
@@ -453,6 +474,11 @@ export class DevinLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
     writer: WritableStreamDefaultWriter<LanguageModelV3StreamPart>,
   ): Promise<void> {
+    // AI SDK v3 streams open with `stream-start`, on every path. Queued, not
+    // awaited: the write settles only once the consumer reads, and acquiring
+    // the session must not wait for that.
+    void writer.write({ type: "stream-start", warnings: [] }).catch(() => {});
+
     // opencode 2.4.3 does not set `abortSignal`; on user abort it cancels the
     // readable reader instead. Derive an internal abort from that cancellation
     // and combine it with any host-provided signal.
@@ -620,7 +646,10 @@ export class DevinLanguageModel implements LanguageModelV3 {
           return;
         }
 
-        if (isRestartError(error) && attempt === 0) {
+        // Replay only while the consumer has seen nothing from this turn: a
+        // retry after a streamed part would duplicate output and re-run the
+        // first attempt's side effects (approved writes, exec).
+        if (isRestartError(error) && attempt === 0 && turn.emitted === 0) {
           attempt += 1;
           retrying = true;
           await turn.close();

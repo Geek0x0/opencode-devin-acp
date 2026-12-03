@@ -27,6 +27,7 @@
     }
   ],
   "expected": [
+    { "type": "stream-start", "warnings": [] },
     { "type": "tool-input-start", "id": "t3", "toolName": "write", "providerExecuted": true },
     { "type": "tool-input-delta", "id": "t3", "delta": "{\"file_path\":\"/tmp/outside\",\"content\":\"nope\"}" },
     { "type": "tool-input-end", "id": "t3" },

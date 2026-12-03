@@ -251,8 +251,10 @@ describe.skipIf(!ENABLED)("devin ACP end-to-end", () => {
         );
 
         // Abort only once the turn has produced something, so the signal lands
-        // mid-turn rather than before the prompt was sent.
-        const first = await reader.read();
+        // mid-turn rather than before the prompt was sent. `stream-start` is
+        // written before the session is acquired, so it proves nothing here.
+        let first = await reader.read();
+        while (!first.done && first.value?.type === "stream-start") first = await reader.read();
         expect(first.done).toBe(false);
         const part = first.value;
         if (part?.type === "error") {

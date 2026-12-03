@@ -10,6 +10,7 @@
     }
   ],
   "expected": [
+    { "type": "stream-start", "warnings": [] },
     { "type": "reasoning-start", "id": "reasoning-0" },
     { "type": "reasoning-delta", "id": "reasoning-0", "delta": "[plan] Inspect repo\n[plan] Patch file" },
     { "type": "reasoning-end", "id": "reasoning-0" },

@@ -250,8 +250,7 @@ export class SessionPool {
         try {
           await entry.ready;
         } catch (error) {
-          await this.closeEntry(entry);
-          throw error;
+          throw await this.initFailure(entry, error);
         }
 
         if (this.disposed) throw new Error("SessionPool is disposed");
@@ -530,6 +529,36 @@ export class SessionPool {
     return new AcpFatalError(undefined, { cause: error });
   }
 
+  /**
+   * Classifies a failed `initialize`/`session/new` on a freshly created entry.
+   * A transport death is accounted like a mid-turn crash: the first one
+   * spends the entry's restart (the next acquire rebuilds the slot; this
+   * acquire still fails with the transport error, since no turn is replayed),
+   * a later one marks the key failed. Any other failure closes the entry as
+   * before.
+   */
+  private async initFailure(entry: Entry, error: unknown): Promise<unknown> {
+    const owned =
+      !this.disposed && isUsable(entry) && !entry.crashed && !entry.failed && this.entries.get(entry.mapKey) === entry;
+    if (!owned || !isTransportFailure(error)) {
+      await this.closeEntry(entry);
+      return error;
+    }
+
+    this.clearTimer(entry);
+    if (entry.restartsUsed === 0) {
+      entry.restartsUsed = 1;
+      entry.crashed = true;
+      this.retireClient(entry);
+      return error;
+    }
+
+    entry.failed = true;
+    this.failedKeys.add(entry.mapKey);
+    await this.closeEntry(entry);
+    return new AcpFatalError(undefined, { cause: error });
+  }
+
   /** Starts closing the crashed client exactly once. */
   private retireClient(entry: Entry): void {
     if (entry.retired !== undefined) return;
@@ -594,6 +623,23 @@ export class SessionPool {
         () => new Error("SessionPool: timed out rebuilding the crashed process"),
       );
     } catch (error) {
+      if (isTransportFailure(error) && !this.disposed && !entry.closed) {
+        // The replacement died during init: that is the second crash on this
+        // key. Mark it failed so later acquires throw without spawning.
+        entry.failed = true;
+        this.failedKeys.add(entry.mapKey);
+        entry.retired = { client, closing: this.closePendingClient(client) };
+        try {
+          await withTimeout(
+            this.closeEntry(entry),
+            DISPOSE_TIMEOUT_MS,
+            () => new Error("SessionPool: timed out closing a failed replacement client"),
+          );
+        } catch {
+          // Best effort: the close keeps running and stays tracked.
+        }
+        throw new AcpFatalError(undefined, { cause: error });
+      }
       // Keep the slot marked crashed so the next acquire retries the rebuild;
       // never leave the failed replacement process running.
       entry.crashed = true;
