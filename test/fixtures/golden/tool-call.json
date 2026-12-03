@@ -1,0 +1,30 @@
+{
+  "stopReason": "end_turn",
+  "updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "toolu_1",
+      "title": "Wrote /tmp/a",
+      "kind": "edit",
+      "rawInput": { "file_path": "/tmp/a", "content": "hi" },
+      "_meta": { "cognition.ai/inferenceToolName": "write" }
+    }
+  ],
+  "expected": [
+    { "type": "tool-input-start", "id": "toolu_1", "toolName": "write", "providerExecuted": true },
+    { "type": "tool-input-delta", "id": "toolu_1", "delta": "{\"file_path\":\"/tmp/a\",\"content\":\"hi\"}" },
+    { "type": "tool-input-end", "id": "toolu_1" },
+    {
+      "type": "tool-call",
+      "toolCallId": "toolu_1",
+      "toolName": "write",
+      "input": "{\"file_path\":\"/tmp/a\",\"content\":\"hi\"}",
+      "providerExecuted": true
+    },
+    {
+      "type": "finish",
+      "usage": { "inputTokens": {}, "outputTokens": {} },
+      "finishReason": { "unified": "stop", "raw": "end_turn" }
+    }
+  ]
+}

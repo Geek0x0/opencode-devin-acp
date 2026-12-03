@@ -1,6 +1,19 @@
 export type PoolKey = { sessionID: string; modelID: string; cwd: string; agent?: string };
 export type AcpUpdate = { sessionUpdate: string } & Record<string, any>;
 export type AcpStopReason = "end_turn" | "max_tokens" | "cancelled" | "refusal";
+/**
+ * Optional `usage` carried by a `session/prompt` result (stage 0: present in
+ * this Devin build). `inputTokens` includes cached reads, so the non-cached
+ * count is `inputTokens - cachedReadTokens`. `usage_update` notifications are
+ * session-cumulative and must not be mapped to per-turn usage.
+ */
+export type AcpUsage = {
+  totalTokens?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+};
 export type PermissionRequest = {
   sessionId: string;
   toolCall: { toolCallId: string; title?: string; kind?: string; rawInput?: unknown; permissionRule?: string };

@@ -1,33 +1,583 @@
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
+  LanguageModelV3FinishReason,
   LanguageModelV3GenerateResult,
   LanguageModelV3StreamPart,
+  LanguageModelV3Usage,
 } from "@ai-sdk/provider";
-import type { SessionPool } from "./acp/pool.js";
-import type { DevinSettings, ModelInfo } from "./types.js";
+import type { Lease, SessionPool } from "./acp/pool.js";
+import { resolveSettings } from "./config.js";
+import { toAcpPrompt } from "./prompt.js";
+import type { AcpStopReason, AcpUpdate, AcpUsage, DevinSettings, ModelInfo, PoolKey } from "./types.js";
 
+/** Bound the first-turn marker set for long-lived model instances. */
+const MAX_TRACKED_SESSIONS = 1024;
+
+const HEADER_SESSION = "x-opencode-session";
+const HEADER_AGENT = "x-opencode-agent";
+const HEADER_CWD = "x-opencode-cwd";
+
+/** A provider logger that already reported the runtime/bootstrap disagreement. */
+const settingsWarned = new WeakSet<(message: string) => void>();
+
+const ABORTED = Symbol("aborted");
+
+type ProviderOptionValues = { sessionID?: string; cwd?: string; agent?: string };
+
+export type DevinLanguageModelDeps = {
+  pool: SessionPool;
+  modelInfo: ModelInfo;
+  settings: DevinSettings;
+  resolveAgent(headers: Record<string, string>): { agent?: string };
+  log(msg: string): void;
+  /**
+   * Stage-5b runtime layer (`providers.devin.settings`). When non-empty it
+   * wins over the setup-time bootstrap `settings`; when absent or empty the
+   * bootstrap value is used unchanged.
+   */
+  hookOptions?: Record<string, unknown>;
+  env?: NodeJS.ProcessEnv;
+};
+
+function asRecord(value: unknown): Record<string, any> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, any>)
+    : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function numberOrUndefined(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function normalizeHeaders(headers: Record<string, string | undefined> | undefined): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    if (typeof value === "string" && value.length > 0) normalized[key.toLowerCase()] = value;
+  }
+  return normalized;
+}
+
+/** Accepts the AI SDK namespace shape (`{devin:{...}}`) and a flat object. */
+function readProviderOptions(providerOptions: unknown): ProviderOptionValues {
+  const record = asRecord(providerOptions);
+  const devin = asRecord(record?.devin) ?? {};
+  const flat = record ?? {};
+  return {
+    sessionID:
+      nonEmptyString(devin.sessionID) ??
+      nonEmptyString(devin.sessionId) ??
+      nonEmptyString(flat.sessionID) ??
+      nonEmptyString(flat.sessionId),
+    cwd: nonEmptyString(devin.cwd) ?? nonEmptyString(flat.cwd),
+    agent: nonEmptyString(devin.agent) ?? nonEmptyString(flat.agent),
+  };
+}
+
+function mapStopReason(stopReason: AcpStopReason): LanguageModelV3FinishReason["unified"] {
+  switch (stopReason) {
+    case "max_tokens":
+      return "length";
+    case "cancelled":
+      return "other";
+    case "refusal":
+      return "content-filter";
+    case "end_turn":
+    default:
+      return "stop";
+  }
+}
+
+/**
+ * Maps ACP `session/prompt` usage onto AI SDK v3 usage. A missing usage object
+ * (or missing field) stays `undefined`; zeros are never fabricated.
+ */
+function mapUsage(usage: AcpUsage | undefined): LanguageModelV3Usage {
+  const input = numberOrUndefined(usage?.inputTokens);
+  const cachedRead = numberOrUndefined(usage?.cachedReadTokens);
+  const cachedWrite = numberOrUndefined(usage?.cachedWriteTokens);
+  const output = numberOrUndefined(usage?.outputTokens);
+  return {
+    inputTokens: {
+      total: input,
+      noCache: input !== undefined && cachedRead !== undefined ? Math.max(0, input - cachedRead) : undefined,
+      cacheRead: cachedRead,
+      cacheWrite: cachedWrite,
+    },
+    outputTokens: {
+      total: output,
+      text: undefined,
+      reasoning: undefined,
+    },
+  };
+}
+
+function finishPart(
+  unified: LanguageModelV3FinishReason["unified"],
+  raw: string | undefined,
+  usage?: AcpUsage,
+): LanguageModelV3StreamPart {
+  return { type: "finish", finishReason: { unified, raw }, usage: mapUsage(usage) };
+}
+
+function textFromContent(content: unknown): string | undefined {
+  if (Array.isArray(content)) {
+    const parts = content
+      .map((entry) => textFromContent(entry))
+      .filter((text): text is string => typeof text === "string");
+    return parts.length > 0 ? parts.join("") : undefined;
+  }
+  const record = asRecord(content);
+  if (!record) return undefined;
+  if (record.type === "text" && typeof record.text === "string") return record.text;
+  return undefined;
+}
+
+function toolNameOf(update: Record<string, any>): string {
+  const meta = asRecord(update._meta);
+  return (
+    nonEmptyString(meta?.["cognition.ai/inferenceToolName"]) ??
+    nonEmptyString(update.kind) ??
+    nonEmptyString(update.title) ??
+    "tool"
+  );
+}
+
+function stringifyToolInput(rawInput: unknown): string {
+  if (typeof rawInput === "string") return rawInput;
+  const json = JSON.stringify(rawInput ?? {});
+  return json === undefined ? "{}" : json;
+}
+
+function toolContentText(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  const lines: string[] = [];
+  for (const raw of content) {
+    const entry = asRecord(raw);
+    if (!entry) continue;
+    if (entry.type === "text" && typeof entry.text === "string") {
+      lines.push(entry.text);
+      continue;
+    }
+    if (entry.type === "content") {
+      const inner = asRecord(entry.content);
+      if (inner?.type === "text" && typeof inner.text === "string") lines.push(inner.text);
+      continue;
+    }
+    if (entry.type === "diff") {
+      if (typeof entry.path === "string") lines.push(entry.path);
+      if (typeof entry.newText === "string") lines.push(entry.newText);
+    }
+  }
+  return lines.join("\n");
+}
+
+function isRestartError(error: unknown): boolean {
+  return asRecord(error)?.kind === "acp-restart";
+}
+
+function isAbortError(error: unknown): boolean {
+  return asRecord(error)?.name === "AbortError";
+}
+
+function isSameSettings(a: DevinSettings, b: DevinSettings): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function effectiveSettings(deps: DevinLanguageModelDeps): DevinSettings {
+  const hookOptions = deps.hookOptions;
+  if (!hookOptions || Object.keys(hookOptions).length === 0) return deps.settings;
+
+  const resolved = resolveSettings(hookOptions, deps.env ?? process.env);
+  if (!isSameSettings(resolved, deps.settings) && !settingsWarned.has(deps.log)) {
+    settingsWarned.add(deps.log);
+    deps.log("[devin] providers.devin.settings override the plugin bootstrap settings");
+  }
+  return resolved;
+}
+
+/**
+ * Buffers the ordering-sensitive stream-part state machine and serializes
+ * writes so a synchronous `onUpdate` callback cannot interleave deltas.
+ */
+class TurnWriter {
+  private textId: string | null = null;
+  private reasoningId: string | null = null;
+  private textCount = 0;
+  private reasoningCount = 0;
+  private readonly toolNames = new Map<string, string>();
+  private readonly closedTools = new Set<string>();
+  private chain: Promise<void> = Promise.resolve();
+  private disabled = false;
+
+  constructor(private readonly writer: WritableStreamDefaultWriter<LanguageModelV3StreamPart>) {}
+
+  update(update: AcpUpdate): void {
+    if (this.disabled) return;
+    try {
+      switch (update.sessionUpdate) {
+        case "agent_message_chunk": {
+          const text = textFromContent(update.content);
+          if (text !== undefined) this.text(text);
+          break;
+        }
+        case "agent_thought_chunk": {
+          const text = textFromContent(update.content);
+          if (text !== undefined) this.reasoning(text);
+          break;
+        }
+        case "tool_call":
+          this.toolCall(update);
+          break;
+        case "tool_call_update":
+          this.toolCallUpdate(update);
+          break;
+        case "plan":
+          this.plan(update);
+          break;
+        default:
+          // session_info_update / usage_update / config_option_update / etc.
+          break;
+      }
+    } catch {
+      // A malformed update must never tear down the turn.
+    }
+  }
+
+  /** Ignore updates after the turn result settled (or after an abort). */
+  disable(): void {
+    this.disabled = true;
+  }
+
+  async close(): Promise<void> {
+    const parts: LanguageModelV3StreamPart[] = [];
+    if (this.reasoningId !== null) {
+      parts.push({ type: "reasoning-end", id: this.reasoningId });
+      this.reasoningId = null;
+    }
+    if (this.textId !== null) {
+      parts.push({ type: "text-end", id: this.textId });
+      this.textId = null;
+    }
+    this.emit(parts);
+    await this.chain;
+  }
+
+  private emit(parts: LanguageModelV3StreamPart[]): void {
+    if (parts.length === 0) return;
+    this.chain = this.chain.then(async () => {
+      for (const part of parts) await this.writer.write(part);
+    });
+  }
+
+  private text(delta: string): void {
+    if (delta.length === 0) return;
+    const parts: LanguageModelV3StreamPart[] = [];
+    if (this.reasoningId !== null) {
+      parts.push({ type: "reasoning-end", id: this.reasoningId });
+      this.reasoningId = null;
+    }
+    if (this.textId === null) {
+      this.textId = `text-${this.textCount++}`;
+      parts.push({ type: "text-start", id: this.textId });
+    }
+    parts.push({ type: "text-delta", id: this.textId, delta });
+    this.emit(parts);
+  }
+
+  private reasoning(delta: string): void {
+    if (delta.length === 0) return;
+    const parts: LanguageModelV3StreamPart[] = [];
+    if (this.textId !== null) {
+      parts.push({ type: "text-end", id: this.textId });
+      this.textId = null;
+    }
+    if (this.reasoningId === null) {
+      this.reasoningId = `reasoning-${this.reasoningCount++}`;
+      parts.push({ type: "reasoning-start", id: this.reasoningId });
+    }
+    parts.push({ type: "reasoning-delta", id: this.reasoningId, delta });
+    this.emit(parts);
+  }
+
+  private toolCall(update: Record<string, any>): void {
+    const toolCallId = nonEmptyString(update.toolCallId);
+    if (toolCallId === undefined || this.toolNames.has(toolCallId)) return;
+
+    const toolName = toolNameOf(update);
+    this.toolNames.set(toolCallId, toolName);
+    const input = stringifyToolInput(update.rawInput);
+
+    const parts: LanguageModelV3StreamPart[] = [];
+    if (this.reasoningId !== null) {
+      parts.push({ type: "reasoning-end", id: this.reasoningId });
+      this.reasoningId = null;
+    }
+    if (this.textId !== null) {
+      parts.push({ type: "text-end", id: this.textId });
+      this.textId = null;
+    }
+    parts.push({ type: "tool-input-start", id: toolCallId, toolName, providerExecuted: true });
+    parts.push({ type: "tool-input-delta", id: toolCallId, delta: input });
+    parts.push({ type: "tool-input-end", id: toolCallId });
+    parts.push({
+      type: "tool-call",
+      toolCallId,
+      toolName,
+      input,
+      providerExecuted: true,
+    });
+    this.emit(parts);
+  }
+
+  private toolCallUpdate(update: Record<string, any>): void {
+    const toolCallId = nonEmptyString(update.toolCallId);
+    if (toolCallId === undefined) return;
+    if (update.status !== "completed" && update.status !== "failed") return;
+    if (this.closedTools.has(toolCallId)) return;
+    this.closedTools.add(toolCallId);
+
+    const toolName = this.toolNames.get(toolCallId) ?? toolNameOf(update);
+    const text = toolContentText(update.content);
+    const rejected = asRecord(update._meta)?.["cognition.ai/rejected"] === true;
+
+    if (update.status === "failed") {
+      const error = text.length > 0 ? text : rejected ? "rejected by user" : "tool failed";
+      this.emit([{ type: "tool-result", toolCallId, toolName, result: { error }, isError: true }]);
+      return;
+    }
+
+    this.emit([{ type: "tool-result", toolCallId, toolName, result: text.length > 0 ? text : {} }]);
+  }
+
+  private plan(update: Record<string, any>): void {
+    const entries = Array.isArray(update.entries) ? update.entries : [];
+    const lines: string[] = [];
+    for (const raw of entries) {
+      const content = nonEmptyString(asRecord(raw)?.content);
+      if (content !== undefined) lines.push(`[plan] ${content}`);
+    }
+    if (lines.length === 0) return;
+    // Keep separate plan updates in separate reasoning blocks; otherwise
+    // consecutive `[plan]` lines would concatenate without a separator.
+    if (this.reasoningId !== null) {
+      this.emit([{ type: "reasoning-end", id: this.reasoningId }]);
+      this.reasoningId = null;
+    }
+    this.reasoning(lines.join("\n"));
+  }
+}
+
+/**
+ * AI SDK v3 language model over one Devin ACP session. The pool owns process
+ * and ACP session lifetime; this class maps `session/update` notifications to
+ * stream parts and never throws from `doStream` (failures become an `error`
+ * part followed by `finish` with reason `other`).
+ */
 export class DevinLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3" as const;
   readonly provider = "devin";
   readonly modelId: string;
   readonly supportedUrls = {};
+  /** Runtime settings (hook options when present, else bootstrap settings). */
+  readonly settings: DevinSettings;
 
-  constructor(deps: {
-    pool: SessionPool;
-    modelInfo: ModelInfo;
-    settings: DevinSettings;
-    resolveAgent(headers: Record<string, string>): { agent?: string };
-    log(msg: string): void;
-  }) {
+  private readonly deps: DevinLanguageModelDeps;
+  /** ACP session ids whose one-off system block has already been sent. */
+  private readonly seenSessions = new Set<string>();
+
+  constructor(deps: DevinLanguageModelDeps) {
+    this.deps = deps;
     this.modelId = deps.modelInfo.modelID;
+    this.settings = effectiveSettings(deps);
   }
 
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
-    throw new Error("not implemented: DevinLanguageModel.doGenerate");
+    throw new Error("Devin provider supports streaming only");
   }
 
-  async doStream(_options: LanguageModelV3CallOptions): Promise<{ stream: ReadableStream<LanguageModelV3StreamPart> }> {
-    throw new Error("not implemented: DevinLanguageModel.doStream");
+  async doStream(
+    options: LanguageModelV3CallOptions,
+  ): Promise<{ stream: ReadableStream<LanguageModelV3StreamPart> }> {
+    const transform = new TransformStream<LanguageModelV3StreamPart, LanguageModelV3StreamPart>();
+    const writer = transform.writable.getWriter();
+
+    void this.pump(options, writer)
+      .catch(async (error: unknown) => {
+        try {
+          await writer.write({ type: "error", error });
+          await writer.write(finishPart("other", "error"));
+        } catch {
+          // The consumer cancelled the stream; nothing left to report to.
+        }
+      })
+      .finally(() => {
+        void writer.close().catch(() => {});
+      });
+
+    return { stream: transform.readable };
   }
+
+  private async pump(
+    options: LanguageModelV3CallOptions,
+    writer: WritableStreamDefaultWriter<LanguageModelV3StreamPart>,
+  ): Promise<void> {
+    const signal = options.abortSignal;
+    if (signal?.aborted) {
+      await writer.write(finishPart("other", "aborted"));
+      return;
+    }
+
+    const headers = normalizeHeaders(options.headers);
+    const key = this.buildKey(headers, options.providerOptions);
+    // One writer for the whole stream: a restart retry continues the same
+    // block ids instead of reusing `text-0` after it was already ended.
+    const turn = new TurnWriter(writer);
+    let attempt = 0;
+
+    for (;;) {
+      let lease: Lease;
+      try {
+        lease = await this.deps.pool.acquire(key);
+      } catch (error) {
+        await writer.write({ type: "error", error });
+        await writer.write(finishPart("other", "error"));
+        return;
+      }
+
+      let usage: AcpUsage | undefined;
+      let cancelled = false;
+
+      const cancel = async (): Promise<void> => {
+        if (cancelled) return;
+        cancelled = true;
+        try {
+          await lease.client.cancel(lease.sessionId);
+        } catch {
+          // Cancellation is best effort; the stream still closes locally.
+        }
+      };
+      const onAbort = (): void => {
+        void cancel();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        const firstTurn = this.markSession(lease.sessionId);
+        const blocks = this.buildBlocks(options, firstTurn);
+        const promptPromise = lease.client.prompt(lease.sessionId, blocks, {
+          signal,
+          onUpdate: (update) => turn.update(update),
+          onUsage: (value) => {
+            usage = value;
+          },
+        });
+
+        const stopReason = await raceAbort(promptPromise, signal);
+        turn.disable();
+        await turn.close();
+
+        if (stopReason === ABORTED) {
+          await cancel();
+          await writer.write(finishPart("other", "aborted"));
+          return;
+        }
+
+        await writer.write(finishPart(mapStopReason(stopReason), stopReason, usage));
+        return;
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) {
+          turn.disable();
+          await cancel();
+          await turn.close();
+          await writer.write(finishPart("other", "aborted"));
+          return;
+        }
+
+        if (isRestartError(error) && attempt === 0) {
+          attempt += 1;
+          await turn.close();
+          continue;
+        }
+
+        turn.disable();
+        await turn.close();
+        await writer.write({ type: "error", error });
+        await writer.write(finishPart("other", "error"));
+        return;
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        lease.release();
+      }
+    }
+  }
+
+  private buildKey(
+    headers: Record<string, string>,
+    providerOptions: unknown,
+  ): PoolKey {
+    const fallback = readProviderOptions(providerOptions);
+    const resolvedAgent = this.deps.resolveAgent(headers);
+    const agent = resolvedAgent?.agent ?? headers[HEADER_AGENT] ?? fallback.agent;
+    return {
+      sessionID: headers[HEADER_SESSION] ?? fallback.sessionID ?? "unknown",
+      modelID: this.modelId,
+      cwd: headers[HEADER_CWD] ?? fallback.cwd ?? process.cwd(),
+      ...(agent !== undefined ? { agent } : {}),
+    };
+  }
+
+  private buildBlocks(options: LanguageModelV3CallOptions, firstTurn: boolean): unknown[] {
+    const system: string[] = [];
+    const messages: Array<{ role: string; parts: any[] }> = [];
+
+    for (const message of options.prompt ?? []) {
+      if (message.role === "system") {
+        if (typeof message.content === "string" && message.content.length > 0) system.push(message.content);
+        continue;
+      }
+      const content: unknown = (message as { content?: unknown }).content;
+      messages.push({ role: message.role, parts: Array.isArray(content) ? content : [] });
+    }
+
+    return toAcpPrompt({ system, messages, firstTurn });
+  }
+
+  /** Returns true exactly once per ACP session, so the system block is sent first. */
+  private markSession(sessionId: string): boolean {
+    const seen = this.seenSessions.has(sessionId);
+    if (seen) return false;
+
+    this.seenSessions.add(sessionId);
+    while (this.seenSessions.size > MAX_TRACKED_SESSIONS) {
+      const oldest = this.seenSessions.values().next().value;
+      if (oldest === undefined) break;
+      this.seenSessions.delete(oldest);
+    }
+    return true;
+  }
+}
+
+async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T | typeof ABORTED> {
+  if (!signal) return promise;
+  if (signal.aborted) return ABORTED;
+
+  return new Promise<T | typeof ABORTED>((resolve, reject) => {
+    const onAbort = (): void => resolve(ABORTED);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }

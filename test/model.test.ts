@@ -1,0 +1,538 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
+import { DevinLanguageModel } from "../src/model.js";
+import type { Lease, SessionPool } from "../src/acp/pool.js";
+import type {
+  AcpRestartError,
+  AcpFatalError,
+  AcpStopReason,
+  AcpUpdate,
+  AcpUsage,
+  DevinSettings,
+  ModelInfo,
+  PoolKey,
+} from "../src/types.js";
+
+const GOLDEN = new URL("./fixtures/golden/", import.meta.url);
+
+function golden(name: string): any {
+  return JSON.parse(readFileSync(fileURLToPath(new URL(name, GOLDEN)), "utf8"));
+}
+
+const MODEL_INFO: ModelInfo = {
+  modelID: "test-model",
+  name: "Test Model",
+  family: "test",
+  limit: { context: 1_000, output: 1_000 },
+  cost: { input: 0, output: 0, cache: { read: 0 } },
+};
+
+const SETTINGS: DevinSettings = {
+  binary: "devin",
+  permissionMode: "normal",
+  sessionMode: "accept-edits",
+  sandbox: false,
+  processModel: "in-process",
+  modelsTTLms: 86_400_000,
+  maxProcesses: 8,
+  idleTTLms: 1_800_000,
+  extraArgs: [],
+  cloud: false,
+};
+
+type FakePromptOptions = {
+  sessionId: string;
+  blocks: unknown[];
+  signal?: AbortSignal;
+  onUpdate(update: AcpUpdate): void;
+  onUsage?(usage: AcpUsage): void;
+};
+
+type FakeClient = {
+  prompt: ReturnType<typeof vi.fn>;
+  cancel: ReturnType<typeof vi.fn>;
+};
+
+function scriptedClient(opts: {
+  updates?: AcpUpdate[];
+  stopReason?: AcpStopReason;
+  usage?: AcpUsage;
+  error?: unknown;
+  hang?: boolean;
+}): FakeClient {
+  return {
+    prompt: vi.fn(async (sessionId: string, blocks: unknown[], call: FakePromptOptions) => {
+      for (const update of opts.updates ?? []) call.onUpdate(update);
+      if (opts.usage !== undefined) call.onUsage?.(opts.usage);
+      if (opts.error !== undefined) throw opts.error;
+      if (opts.hang) {
+        await new Promise<void>((resolve) => {
+          if (call.signal?.aborted) resolve();
+          else call.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }
+      return opts.stopReason ?? "end_turn";
+    }),
+    cancel: vi.fn(async () => {}),
+  };
+}
+
+function leaseFor(client: unknown, sessionId = "acp-session-1"): Lease {
+  const key: PoolKey = { sessionID: "sess-1", modelID: MODEL_INFO.modelID, cwd: "/tmp/work" };
+  return { key, client: client as any, sessionId, release: vi.fn() };
+}
+
+function poolWith(leases: Lease[]): { pool: SessionPool; acquire: ReturnType<typeof vi.fn> } {
+  let index = 0;
+  const acquire = vi.fn(async (_key: PoolKey) => leases[Math.min(index++, leases.length - 1)]!);
+  return { pool: { acquire } as unknown as SessionPool, acquire };
+}
+
+function makeModel(opts: {
+  pool: SessionPool;
+  settings?: DevinSettings;
+  hookOptions?: Record<string, unknown>;
+  env?: NodeJS.ProcessEnv;
+  log?: (message: string) => void;
+  resolveAgent?: (headers: Record<string, string>) => { agent?: string };
+}): DevinLanguageModel {
+  return new DevinLanguageModel({
+    pool: opts.pool,
+    modelInfo: MODEL_INFO,
+    settings: opts.settings ?? SETTINGS,
+    hookOptions: opts.hookOptions,
+    env: opts.env ?? {},
+    resolveAgent: opts.resolveAgent ?? (() => ({})),
+    log: opts.log ?? (() => {}),
+  });
+}
+
+function callOptions(overrides: Record<string, unknown> = {}): any {
+  return {
+    prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+    headers: {
+      "x-opencode-session": "sess-1",
+      "x-opencode-cwd": "/tmp/work",
+    },
+    ...overrides,
+  };
+}
+
+async function collect(model: DevinLanguageModel, options: any): Promise<any[]> {
+  const { stream } = await model.doStream(options);
+  const reader = stream.getReader();
+  const parts: any[] = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+  }
+  return parts;
+}
+
+/** JSON round-trip drops the `undefined` usage fields the fixtures omit. */
+function jsonParts(parts: unknown[]): unknown[] {
+  return JSON.parse(JSON.stringify(parts));
+}
+
+function finishOf(parts: any[]): any {
+  const finish = parts.find((part) => part.type === "finish");
+  expect(finish, "stream did not finish").toBeDefined();
+  return finish;
+}
+
+function restartError(): AcpRestartError {
+  return Object.assign(new Error("restart budget spent"), { kind: "acp-restart" as const });
+}
+
+function fatalError(): AcpFatalError {
+  return Object.assign(new Error("fatal acp failure"), { kind: "acp-fatal" as const });
+}
+
+describe("DevinLanguageModel.doGenerate", () => {
+  it("throws exactly the streaming-only message", async () => {
+    const model = makeModel({ pool: poolWith([leaseFor(scriptedClient({}))]).pool });
+
+    await expect(model.doGenerate(callOptions())).rejects.toThrow("Devin provider supports streaming only");
+  });
+});
+
+describe("DevinLanguageModel.doStream golden mappings", () => {
+  it("maps agent_message_chunk twice to one stable text block", async () => {
+    const fixture = golden("text.json");
+    const client = scriptedClient({ updates: fixture.updates, stopReason: fixture.stopReason });
+    const lease = leaseFor(client);
+    const model = makeModel({ pool: poolWith([lease]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(jsonParts(parts)).toEqual(fixture.expected);
+    expect(lease.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps agent_thought_chunk to reasoning parts", async () => {
+    const fixture = golden("reasoning.json");
+    const client = scriptedClient({ updates: fixture.updates, stopReason: fixture.stopReason });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(jsonParts(parts)).toEqual(fixture.expected);
+  });
+
+  it("maps tool_call to provider-executed tool input and call parts", async () => {
+    const fixture = golden("tool-call.json");
+    const client = scriptedClient({ updates: fixture.updates, stopReason: fixture.stopReason });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(jsonParts(parts)).toEqual(fixture.expected);
+    const call = parts.find((part) => part.type === "tool-call");
+    expect(call.providerExecuted).toBe(true);
+    expect(JSON.parse(call.input)).toEqual(fixture.updates[0].rawInput);
+  });
+
+  it("maps completed and failed tool_call_update to tool-result and ignores running states", async () => {
+    const fixture = golden("tool-updates.json");
+    const client = scriptedClient({ updates: fixture.updates, stopReason: fixture.stopReason });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(jsonParts(parts)).toEqual(fixture.expected);
+    const results = parts.filter((part) => part.type === "tool-result");
+    expect(results).toHaveLength(2);
+    expect(results[1]).toMatchObject({ isError: true, result: { error: "boom" } });
+  });
+
+  it("maps plan entries to [plan] reasoning lines without a custom part", async () => {
+    const fixture = golden("plan.json");
+    const client = scriptedClient({ updates: fixture.updates, stopReason: fixture.stopReason });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(jsonParts(parts)).toEqual(fixture.expected);
+    expect(parts.some((part) => part.type === "plan")).toBe(false);
+  });
+
+  it("keeps streaming after a rejected tool call and ends with the real stop reason", async () => {
+    const fixture = golden("reject.json");
+    const client = scriptedClient({ updates: fixture.updates, stopReason: fixture.stopReason });
+    const lease = leaseFor(client);
+    const model = makeModel({ pool: poolWith([lease]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(jsonParts(parts)).toEqual(fixture.expected);
+    expect(client.cancel).not.toHaveBeenCalled();
+    expect(finishOf(parts).finishReason).toEqual({ unified: "stop", raw: "end_turn" });
+  });
+});
+
+describe("DevinLanguageModel.doStream stop reasons", () => {
+  it.each([
+    ["end_turn", "stop"],
+    ["max_tokens", "length"],
+    ["cancelled", "other"],
+    ["refusal", "content-filter"],
+  ] as const)("maps %s to %s", async (stopReason, unified) => {
+    const client = scriptedClient({ stopReason });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(finishOf(parts).finishReason).toEqual({ unified, raw: stopReason });
+  });
+
+  it("finishes other without hanging when the turn reports cancelled", async () => {
+    const client = scriptedClient({ stopReason: "cancelled" });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(parts.map((part) => part.type)).toEqual(["finish"]);
+    expect(finishOf(parts).finishReason.unified).toBe("other");
+  });
+});
+
+describe("DevinLanguageModel.doStream usage", () => {
+  it("maps session/prompt usage with cached reads subtracted from input", async () => {
+    const fixture = golden("usage.json");
+    const client = scriptedClient({
+      updates: fixture.updates,
+      stopReason: fixture.stopReason,
+      usage: fixture.usage,
+    });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(jsonParts(parts)).toEqual(fixture.expected);
+    expect(finishOf(parts).usage).toEqual({
+      inputTokens: { total: 46059, noCache: 2484, cacheRead: 43575, cacheWrite: undefined },
+      outputTokens: { total: 58, text: undefined, reasoning: undefined },
+    });
+  });
+
+  it("leaves every usage field undefined when the prompt result carries no usage", async () => {
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+    const { usage } = finishOf(parts);
+
+    expect(usage.inputTokens.total).toBeUndefined();
+    expect(usage.inputTokens.noCache).toBeUndefined();
+    expect(usage.inputTokens.cacheRead).toBeUndefined();
+    expect(usage.inputTokens.cacheWrite).toBeUndefined();
+    expect(usage.outputTokens.total).toBeUndefined();
+    expect(usage.outputTokens.text).toBeUndefined();
+    expect(usage.outputTokens.reasoning).toBeUndefined();
+    expect([usage.inputTokens.total, usage.outputTokens.total]).not.toContain(0);
+  });
+
+  it("ignores cumulative usage_update notifications for per-turn usage", async () => {
+    const client = scriptedClient({
+      stopReason: "end_turn",
+      updates: [
+        {
+          sessionUpdate: "usage_update",
+          used: 46117,
+          size: 1_000_000,
+          _meta: {
+            "cognition.ai/inputTokens": 46059,
+            "cognition.ai/outputTokens": 58,
+            "cognition.ai/cachedReadTokens": 43575,
+          },
+        },
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+      ],
+    });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+
+    const parts = await collect(model, callOptions());
+    const { usage } = finishOf(parts);
+
+    expect(usage.inputTokens.total).toBeUndefined();
+    expect(usage.outputTokens.total).toBeUndefined();
+  });
+});
+
+describe("DevinLanguageModel.doStream cancellation", () => {
+  it("cancels the ACP turn and finishes other without waiting when aborted mid-stream", async () => {
+    const controller = new AbortController();
+    const client = scriptedClient({
+      hang: true,
+      updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } }],
+    });
+    const lease = leaseFor(client);
+    const model = makeModel({ pool: poolWith([lease]).pool });
+
+    const { stream } = await model.doStream(callOptions({ abortSignal: controller.signal }));
+    const reader = stream.getReader();
+    const parts: any[] = [];
+
+    // Wait until the first delta reached the consumer, then abort mid-turn.
+    while (!parts.some((part) => part.type === "text-delta")) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+    }
+    controller.abort();
+
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+    }
+
+    expect(client.cancel).toHaveBeenCalledTimes(1);
+    expect(client.cancel).toHaveBeenCalledWith("acp-session-1");
+    expect(finishOf(parts).finishReason.unified).toBe("other");
+    expect(parts.filter((part) => part.type === "text-end")).toHaveLength(1);
+    expect(lease.release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("DevinLanguageModel.doStream failures", () => {
+  it("emits an error part then finish other when acquiring a lease fails", async () => {
+    const acquire = vi.fn(async () => {
+      throw new Error("pool exhausted");
+    });
+    const pool = { acquire } as unknown as SessionPool;
+    const model = makeModel({ pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(parts[0]).toMatchObject({ type: "error" });
+    expect((parts[0].error as Error).message).toBe("pool exhausted");
+    expect(parts[1].type).toBe("finish");
+    expect(parts[1].finishReason.unified).toBe("other");
+    expect(acquire).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries once with the same blocks and abort signal after AcpRestartError", async () => {
+    const controller = new AbortController();
+    const first = scriptedClient({ error: restartError() });
+    const second = scriptedClient({
+      stopReason: "end_turn",
+      updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered" } }],
+    });
+    const firstLease = leaseFor(first, "acp-first");
+    const secondLease = leaseFor(second, "acp-second");
+    const { pool, acquire } = poolWith([firstLease, secondLease]);
+    const model = makeModel({ pool });
+
+    const parts = await collect(model, callOptions({ abortSignal: controller.signal }));
+
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(first.prompt).toHaveBeenCalledTimes(1);
+    expect(second.prompt).toHaveBeenCalledTimes(1);
+    const firstCall = first.prompt.mock.calls[0]!;
+    const secondCall = second.prompt.mock.calls[0]!;
+    expect(secondCall[1]).toEqual(firstCall[1]);
+    expect(secondCall[2].signal).toBe(controller.signal);
+    expect(parts.map((part) => part.type)).toContain("text-delta");
+    expect(finishOf(parts).finishReason).toEqual({ unified: "stop", raw: "end_turn" });
+    expect(firstLease.release).toHaveBeenCalledTimes(1);
+    expect(secondLease.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("emits error then finish other after a second AcpRestartError", async () => {
+    const first = scriptedClient({ error: restartError() });
+    const second = scriptedClient({ error: restartError() });
+    const { pool, acquire } = poolWith([leaseFor(first), leaseFor(second)]);
+    const model = makeModel({ pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
+    expect(finishOf(parts).finishReason.unified).toBe("other");
+  });
+
+  it("does not retry an AcpFatalError", async () => {
+    const client = scriptedClient({ error: fatalError() });
+    const lease = leaseFor(client);
+    const { pool, acquire } = poolWith([lease]);
+    const model = makeModel({ pool });
+
+    const parts = await collect(model, callOptions());
+
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(parts.map((part) => part.type)).toEqual(["error", "finish"]);
+    expect(finishOf(parts).finishReason.unified).toBe("other");
+    expect(lease.release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("DevinLanguageModel pool key", () => {
+  it("injects the system block only on the first turn of an ACP session", async () => {
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const model = makeModel({ pool: poolWith([leaseFor(client)]).pool });
+    const options = callOptions({
+      prompt: [
+        { role: "system", content: "be nice" },
+        { role: "user", content: [{ type: "text", text: "hi" }] },
+      ],
+    });
+
+    await collect(model, options);
+    await collect(model, options);
+
+    expect(client.prompt.mock.calls[0]![1]).toEqual([
+      { type: "text", text: "[client system context]\n\nbe nice" },
+      { type: "text", text: "hi" },
+    ]);
+    expect(client.prompt.mock.calls[1]![1]).toEqual([{ type: "text", text: "hi" }]);
+  });
+
+  it("builds the key from x-opencode headers", async () => {
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const { pool, acquire } = poolWith([leaseFor(client)]);
+    const model = makeModel({
+      pool,
+      resolveAgent: () => ({ agent: "build" }),
+    });
+
+    await collect(
+      model,
+      callOptions({
+        headers: {
+          "x-opencode-session": "sess-9",
+          "x-opencode-agent": "plan",
+          "x-opencode-cwd": "/tmp/other",
+        },
+      }),
+    );
+
+    expect(acquire).toHaveBeenCalledWith({
+      sessionID: "sess-9",
+      modelID: "test-model",
+      cwd: "/tmp/other",
+      agent: "build",
+    });
+  });
+
+  it("falls back to providerOptions when headers are absent", async () => {
+    const client = scriptedClient({ stopReason: "end_turn" });
+    const { pool, acquire } = poolWith([leaseFor(client)]);
+    const model = makeModel({ pool });
+
+    await collect(
+      model,
+      callOptions({
+        headers: undefined,
+        providerOptions: { devin: { sessionID: "sess-po", cwd: "/tmp/po", agent: "plan" } },
+      }),
+    );
+
+    expect(acquire).toHaveBeenCalledWith({
+      sessionID: "sess-po",
+      modelID: "test-model",
+      cwd: "/tmp/po",
+      agent: "plan",
+    });
+  });
+});
+
+describe("DevinLanguageModel settings", () => {
+  it("re-resolves hook options so they win over bootstrap settings", () => {
+    const log = vi.fn();
+    const model = makeModel({
+      pool: poolWith([leaseFor(scriptedClient({}))]).pool,
+      settings: { ...SETTINGS, permissionMode: "normal" },
+      hookOptions: { permissionMode: "smart" },
+      log,
+    });
+
+    expect(model.settings.permissionMode).toBe("smart");
+    expect(log).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses bootstrap settings when hook options are empty", () => {
+    const log = vi.fn();
+    const model = makeModel({
+      pool: poolWith([leaseFor(scriptedClient({}))]).pool,
+      settings: { ...SETTINGS, permissionMode: "dangerous" },
+      hookOptions: {},
+      log,
+    });
+
+    expect(model.settings.permissionMode).toBe("dangerous");
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it("logs the settings disagreement once per provider logger", () => {
+    const log = vi.fn();
+    const pool = poolWith([leaseFor(scriptedClient({}))]).pool;
+
+    makeModel({ pool, hookOptions: { permissionMode: "smart" }, log });
+    makeModel({ pool, hookOptions: { permissionMode: "smart" }, log });
+
+    expect(log).toHaveBeenCalledTimes(1);
+  });
+});

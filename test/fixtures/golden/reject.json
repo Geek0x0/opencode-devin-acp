@@ -1,0 +1,56 @@
+{
+  "stopReason": "end_turn",
+  "updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "t3",
+      "title": "Wrote /tmp/outside",
+      "kind": "edit",
+      "rawInput": { "file_path": "/tmp/outside", "content": "nope" },
+      "_meta": { "cognition.ai/inferenceToolName": "write" }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "t3",
+      "status": "failed",
+      "content": [
+        {
+          "type": "content",
+          "content": { "type": "text", "text": "Tool execution was rejected: User rejected this tool call" }
+        }
+      ],
+      "_meta": { "cognition.ai/inferenceToolName": "write", "cognition.ai/rejected": true }
+    },
+    {
+      "sessionUpdate": "agent_message_chunk",
+      "content": { "type": "text", "text": "continuing" }
+    }
+  ],
+  "expected": [
+    { "type": "tool-input-start", "id": "t3", "toolName": "write", "providerExecuted": true },
+    { "type": "tool-input-delta", "id": "t3", "delta": "{\"file_path\":\"/tmp/outside\",\"content\":\"nope\"}" },
+    { "type": "tool-input-end", "id": "t3" },
+    {
+      "type": "tool-call",
+      "toolCallId": "t3",
+      "toolName": "write",
+      "input": "{\"file_path\":\"/tmp/outside\",\"content\":\"nope\"}",
+      "providerExecuted": true
+    },
+    {
+      "type": "tool-result",
+      "toolCallId": "t3",
+      "toolName": "write",
+      "result": { "error": "Tool execution was rejected: User rejected this tool call" },
+      "isError": true
+    },
+    { "type": "text-start", "id": "text-0" },
+    { "type": "text-delta", "id": "text-0", "delta": "continuing" },
+    { "type": "text-end", "id": "text-0" },
+    {
+      "type": "finish",
+      "usage": { "inputTokens": {}, "outputTokens": {} },
+      "finishReason": { "unified": "stop", "raw": "end_turn" }
+    }
+  ]
+}

@@ -44,6 +44,7 @@ type PromptStep =
  */
 let promptScript: PromptStep[] = [];
 let promptStopReason = "end_turn";
+let promptUsage: unknown;
 let nextSessionId = "session-1";
 
 const cases: Record<string, CaseHandler> = {
@@ -124,6 +125,7 @@ const cases: Record<string, CaseHandler> = {
   configure: (params, ctx) => {
     if (Array.isArray(params?.script)) promptScript = params.script as PromptStep[];
     if (typeof params?.stopReason === "string") promptStopReason = params.stopReason;
+    if (params?.usage !== undefined) promptUsage = params.usage;
     if (typeof params?.sessionId === "string") nextSessionId = params.sessionId;
     ctx.reply({ ok: true });
   },
@@ -162,7 +164,10 @@ const cases: Record<string, CaseHandler> = {
         await ctx.request("session/request_permission", step.params);
       }
     }
-    ctx.reply({ stopReason: promptStopReason });
+    ctx.reply({
+      stopReason: promptStopReason,
+      ...(promptUsage !== undefined ? { usage: promptUsage } : {}),
+    });
   },
 
   /** Asks the client to read a file and echoes its answer. */

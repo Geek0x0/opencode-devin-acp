@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { AcpClient } from "../../src/acp/client.js";
 import { AcpRpc } from "../../src/acp/rpc.js";
-import type { AcpUpdate, PermissionRequest } from "../../src/types.js";
+import type { AcpUpdate, AcpUsage, PermissionRequest } from "../../src/types.js";
 
 const FIXTURE = fileURLToPath(new URL("../fixtures/fake-acp.ts", import.meta.url));
 const CWD = "/tmp/acp-client-cwd";
@@ -152,6 +152,27 @@ describe("AcpClient.prompt", () => {
       await expect(client.prompt("sess-42", [], { onUpdate: () => {} })).resolves.toBe(stopReason);
     },
   );
+
+  it("forwards the optional session/prompt usage to onUsage", async () => {
+    const { rpc, client } = createClient();
+    const usage = { totalTokens: 10, inputTokens: 8, outputTokens: 2, cachedReadTokens: 3 };
+    await rpc.request("configure", { usage });
+
+    const seen: AcpUsage[] = [];
+    await client.prompt("sess-42", [], { onUpdate: () => {}, onUsage: (value) => seen.push(value) });
+
+    expect(seen).toEqual([usage]);
+  });
+
+  it("does not call onUsage when the prompt result has no usage", async () => {
+    const { rpc, client } = createClient();
+    await rpc.request("configure", { stopReason: "end_turn" });
+
+    const seen: AcpUsage[] = [];
+    await client.prompt("sess-42", [], { onUpdate: () => {}, onUsage: (value) => seen.push(value) });
+
+    expect(seen).toEqual([]);
+  });
 
   it("does not apply the transport's short request timeout to a prompt", async () => {
     const { rpc, client } = createClient({ requestTimeoutMs: 100 });

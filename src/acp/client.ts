@@ -1,6 +1,13 @@
 import { readFile } from "node:fs/promises";
 import { AcpRpcError, type AcpRpc } from "./rpc.js";
-import type { AcpStopReason, AcpUpdate, DevinSettings, PermissionOutcome, PermissionRequest } from "../types.js";
+import type {
+  AcpStopReason,
+  AcpUpdate,
+  AcpUsage,
+  DevinSettings,
+  PermissionOutcome,
+  PermissionRequest,
+} from "../types.js";
 
 /** ACP sessions always start in `accept-edits`; only other modes need a setter call. */
 const DEFAULT_SESSION_MODE: DevinSettings["sessionMode"] = "accept-edits";
@@ -114,12 +121,12 @@ export class AcpClient {
   async prompt(
     sessionId: string,
     blocks: unknown[],
-    opts: { signal?: AbortSignal; onUpdate(u: AcpUpdate): void },
+    opts: { signal?: AbortSignal; onUpdate(u: AcpUpdate): void; onUsage?(usage: AcpUsage): void },
   ): Promise<AcpStopReason> {
     const listeners = this.listenersFor(sessionId);
     listeners.add(opts.onUpdate);
     try {
-      const result = await this.rpc.request<{ stopReason?: unknown }>(
+      const result = await this.rpc.request<{ stopReason?: unknown; usage?: unknown }>(
         "session/prompt",
         { sessionId, prompt: blocks },
         // A turn is unbounded by nature; cancellation and transport close are
@@ -127,6 +134,16 @@ export class AcpClient {
         // session-management calls only.
         { signal: opts.signal, timeoutMs: 0 },
       );
+      // Stage 0: `usage` is optional. `usage_update` notifications are
+      // cumulative, so only the prompt result may feed per-turn usage.
+      const usage = asRecord(result?.usage);
+      if (usage && opts.onUsage) {
+        try {
+          opts.onUsage(usage as AcpUsage);
+        } catch {
+          // A throwing consumer must not fail an otherwise successful turn.
+        }
+      }
       return toStopReason(result?.stopReason);
     } finally {
       listeners.delete(opts.onUpdate);
