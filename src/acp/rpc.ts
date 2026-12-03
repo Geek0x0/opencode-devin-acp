@@ -3,17 +3,29 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 /**
  * JSON-RPC error returned by the ACP server (or raised by the transport
  * itself for timeouts / closed connections / child exits).
+ *
+ * `transport` marks errors that mean the child/stdio itself failed, as opposed
+ * to a well-formed error response from a healthy server (or a request
+ * timeout). Callers must classify crashes on this flag, never on the numeric
+ * code: a server may legitimately use any code in its own responses.
  */
 export class AcpRpcError extends Error {
   readonly code: number;
   readonly data?: unknown;
+  readonly transport: boolean;
 
-  constructor(message: string, code: number, data?: unknown) {
+  constructor(message: string, code: number, data?: unknown, transport = false) {
     super(message);
     this.name = "AcpRpcError";
     this.code = code;
     this.data = data;
+    this.transport = transport;
   }
+}
+
+/** Builds an `AcpRpcError` that the pool classifies as a transport death. */
+function transportError(message: string, code: number, data?: unknown): AcpRpcError {
+  return new AcpRpcError(message, code, data, true);
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -112,9 +124,9 @@ export class AcpRpc {
   ): Promise<T> {
     const signal = opts?.signal;
     if (signal?.aborted) return Promise.reject(abortReason(signal));
-    if (this.closed) return Promise.reject(new AcpRpcError("ACP transport is closed", -32002));
+    if (this.closed) return Promise.reject(transportError("ACP transport is closed", -32002));
     if (this.exitError) return Promise.reject(this.exitError);
-    if (!this.child) return Promise.reject(new AcpRpcError("ACP transport is not started", -32002));
+    if (!this.child) return Promise.reject(transportError("ACP transport is not started", -32002));
 
     const id = this.nextId++;
     const timeoutMs = opts?.timeoutMs ?? this.requestTimeoutMs;
@@ -163,7 +175,7 @@ export class AcpRpc {
       const written = this.write({ jsonrpc: "2.0", id, method, params });
       if (!written) {
         this.settle(id, pending);
-        reject(this.exitError ?? new AcpRpcError("ACP transport is not writable", -32002));
+        reject(this.exitError ?? transportError("ACP transport is not writable", -32002));
       }
     });
   }
@@ -193,7 +205,7 @@ export class AcpRpc {
   private async doClose(): Promise<void> {
     this.closed = true;
     const child = this.child;
-    this.rejectAll(new AcpRpcError("ACP transport closed", -32002));
+    this.rejectAll(transportError("ACP transport closed", -32002));
     if (!child) return;
     if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
       this.child = null;
@@ -350,7 +362,7 @@ export class AcpRpc {
   private buildExitError(): AcpRpcError {
     const tail = this.stderrTail();
     const detail = tail.length > 0 ? `: ${tail}` : "";
-    return new AcpRpcError(
+    return transportError(
       `ACP child exited (code=${this.exitCode ?? "null"}, signal=${this.exitSignal ?? "null"})${detail}`,
       -32003,
     );
@@ -381,12 +393,12 @@ export class AcpRpc {
       this.exitFallback = null;
     }
     if (this.exited) this.exitError = this.buildExitError();
-    else this.exitError ??= new AcpRpcError("ACP child closed", -32003);
+    else this.exitError ??= transportError("ACP child closed", -32003);
     this.rejectAll(this.exitError);
   }
 
   private onChildError(err: Error): void {
-    this.exitError ??= new AcpRpcError(`ACP child failed: ${err.message}`, -32003, err);
+    this.exitError ??= transportError(`ACP child failed: ${err.message}`, -32003, err);
     // After `exit`, wait for `close` (or the fallback timer) so pending
     // requests get the complete stderr tail; before exit, reject immediately.
     if (!this.exited) this.rejectAll(this.exitError);

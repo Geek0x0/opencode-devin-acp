@@ -117,6 +117,8 @@ describe("AcpRpc transport", () => {
 
     expect(err).toBeInstanceOf(AcpRpcError);
     expect(err).toMatchObject({ code: -32000, message: "fake failure", data: { reason: "test" } });
+    // A server-originated error response must not be mistaken for a dead child.
+    expect(err).toMatchObject({ transport: false });
   });
 
   it("rejects every pending request on child exit with the last 200 chars of stderr", async () => {
@@ -130,6 +132,7 @@ describe("AcpRpc transport", () => {
 
     const hangingErr = await hanging;
     expect(hangingErr).toBeInstanceOf(AcpRpcError);
+    expect(hangingErr).toMatchObject({ transport: true });
     expect((hangingErr as Error).message).toContain(marker);
     expect((hangingErr as Error).message).toContain("code=3");
 

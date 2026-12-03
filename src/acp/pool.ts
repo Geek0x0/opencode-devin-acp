@@ -123,8 +123,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
  *
  * Lifecycle:
  * - Capacity: `maxProcesses` bounds real processes, counting both registered
- *   entries and pre-created clients that are not registered yet
- *   (`pendingClients`). When a slot is needed the pool evicts the least
+ *   entries and clients that are created but not registered yet
+ *   (`pendingClients`, which includes a crashed entry's replacement while it
+ *   initializes). When a slot is needed the pool evicts the least
  *   recently used **idle** entry first (close, then await its drain). Only if
  *   no idle entry exists does it evict a busy LRU entry; that entry closes when
  *   its lease releases and the creating acquire waits for the drain. The wait
@@ -548,6 +549,12 @@ export class SessionPool {
    * closed first (one live process per key), then a fresh client + ACP session
    * is initialized. `restartsUsed` is deliberately not reset: the replacement
    * is the entry's last life.
+   *
+   * The replacement is spawned only if the entry is still owned by the pool
+   * after the dead client finished closing; a concurrent `dispose()` /
+   * `invalidateSession()` must not leave an untracked child behind. Until it
+   * is adopted into the entry it is accounted for in `pendingClients`, so it
+   * counts toward capacity and `dispose()` closes it.
    */
   private async rebuildEntry(entry: Entry): Promise<void> {
     const retired = entry.retired;
@@ -557,7 +564,13 @@ export class SessionPool {
       await retired.closing;
     }
 
-    const client = this.createClient(entry.key);
+    if (this.disposed || entry.closed || this.entries.get(entry.mapKey) !== entry) {
+      // The slot was closed while the dead process was going away: do not
+      // spawn a replacement nobody will own.
+      throw new Error("SessionPool: crashed entry closed while rebuilding");
+    }
+
+    const client = this.ensurePendingClient(entry.key, undefined);
     entry.client = client;
     entry.sessionId = "";
     this.installCrashGuard(entry, client);
@@ -575,27 +588,41 @@ export class SessionPool {
     void ready.catch(() => {});
 
     try {
-      await ready;
+      await withTimeout(
+        ready,
+        this.acquireTimeoutMs,
+        () => new Error("SessionPool: timed out rebuilding the crashed process"),
+      );
     } catch (error) {
       // Keep the slot marked crashed so the next acquire retries the rebuild;
       // never leave the failed replacement process running.
       entry.crashed = true;
       try {
-        await client.close();
+        await withTimeout(
+          this.closePendingClient(client),
+          DISPOSE_TIMEOUT_MS,
+          () => new Error("SessionPool: timed out closing a failed replacement client"),
+        );
       } catch {
-        // Best effort; the slot stays crashed either way.
+        // Best effort: the close keeps running and stays tracked.
       }
       throw error;
     }
 
     if (this.disposed || entry.closed || this.entries.get(entry.mapKey) !== entry) {
       try {
-        await client.close();
+        await withTimeout(
+          this.closePendingClient(client),
+          DISPOSE_TIMEOUT_MS,
+          () => new Error("SessionPool: timed out closing a discarded replacement client"),
+        );
       } catch {
         // Disposal owns the accounting; the fresh process must not leak.
       }
       throw new Error("SessionPool is disposed");
     }
+    // Adopted: the process is now accounted for by the live entry.
+    this.pendingClients.delete(client);
     entry.crashed = false;
   }
 
@@ -843,14 +870,13 @@ function isCancellation(error: unknown, signal: AbortSignal | undefined): boolea
 }
 
 /**
- * `AcpRpc` rejects pending requests with `-32003` when the child exits/closes
- * and `-32002` when the transport is already closed/not writable. A request
- * timeout (`-32001`) or a JSON-RPC error response means the process is alive.
+ * `AcpRpc` marks the errors it raises itself for a dead/closed/unwritable
+ * transport (`AcpRpcError.transport`). A server-originated JSON-RPC error
+ * response and a request timeout are not transport deaths even though they
+ * also surface as `AcpRpcError`, so the numeric code must not be used here.
  */
 function isTransportFailure(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  if (error instanceof AcpRpcError) return error.code === -32003 || error.code === -32002;
-  return /transport (?:is )?closed|child (?:exited|closed|failed)|EPIPE|not writable/i.test(error.message);
+  return error instanceof AcpRpcError && error.transport;
 }
 
 function sanitizeTimeout(value: number | undefined, fallback: number): number {

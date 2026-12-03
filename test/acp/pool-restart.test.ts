@@ -33,17 +33,22 @@ type FakeClient = {
 
 /**
  * The shape the real `AcpRpc` rejects pending requests with when the child
- * dies (`-32003`) or the transport is already closed (`-32002`).
+ * dies (`-32003`) or the transport is already closed (`-32002`): an
+ * `AcpRpcError` flagged as transport-originated.
  */
 function transportCrash(code = -32003): Promise<never> {
-  return Promise.reject(new AcpRpcError("ACP child exited (code=1, signal=null)", code));
+  return Promise.reject(new AcpRpcError("ACP child exited (code=1, signal=null)", code, undefined, true));
 }
 
 function fakeFactory(scripts: PromptScript[] = []): {
   createClient: (key: PoolKey) => AcpClient;
   clients: FakeClient[];
+  permissionHandler: ReturnType<typeof vi.fn>;
 } {
   const clients: FakeClient[] = [];
+  // Mirrors the production factory contract: every client it creates gets the
+  // plugin's one permission handler, including a crashed entry's replacement.
+  const permissionHandler = vi.fn(async () => ({ outcome: "cancelled" as const }));
   const createClient = vi.fn((_key: PoolKey) => {
     const index = clients.length;
     const script = scripts[index];
@@ -58,10 +63,15 @@ function fakeFactory(scripts: PromptScript[] = []): {
       setPermissionHandler: vi.fn(),
       setReadFileHandler: vi.fn(),
     };
+    client.setPermissionHandler(permissionHandler);
     clients.push(client);
     return client as unknown as AcpClient;
   });
-  return { createClient: createClient as unknown as (key: PoolKey) => AcpClient, clients };
+  return {
+    createClient: createClient as unknown as (key: PoolKey) => AcpClient,
+    clients,
+    permissionHandler,
+  };
 }
 
 function key(sessionID = "sess-1", modelID = "model-a", cwd = "/tmp/work"): PoolKey {
@@ -100,7 +110,7 @@ afterEach(async () => {
 
 describe("SessionPool crash restart", () => {
   it("turns the first mid-turn crash into AcpRestartError, closes the dead client and rebuilds the slot", async () => {
-    const { createClient, clients } = fakeFactory([() => transportCrash()]);
+    const { createClient, clients, permissionHandler } = fakeFactory([() => transportCrash()]);
     const pool = makePool({ createClient });
     const k = key();
 
@@ -116,6 +126,12 @@ describe("SessionPool crash restart", () => {
     expect(second.client).toBe(clients[1]);
     expect(second.sessionId).toBe("acp-session-1");
     expect(second.sessionId).not.toBe(first.sessionId);
+    // The rebuilt client must be created through the same factory contract:
+    // the replacement gets the identical permission handler instance.
+    expect(clients[1]!.setPermissionHandler).toHaveBeenCalledWith(permissionHandler);
+    expect(clients[1]!.setPermissionHandler.mock.calls[0]![0]).toBe(
+      clients[0]!.setPermissionHandler.mock.calls[0]![0],
+    );
     second.release();
   });
 
@@ -206,6 +222,83 @@ describe("SessionPool crash restart", () => {
     expect(again.client).toBe(lease.client);
     expect(clients[0]!.close).not.toHaveBeenCalled();
     again.release();
+  });
+
+  it.each([-32603, -32002, -32003])(
+    "does not treat a server-originated JSON-RPC error (%i) as a transport crash",
+    async (code) => {
+      // A healthy child answering with an application error is not a crash,
+      // even when it reuses a code the transport itself raises on death: the
+      // same process and session must survive and no restart may be consumed.
+      const { createClient, clients } = fakeFactory([() => Promise.reject(new AcpRpcError("boom", code))]);
+      const pool = makePool({ createClient });
+      const k = key();
+
+      const lease = await pool.acquire(k);
+      await expect(promptOn(lease)).rejects.toBeInstanceOf(AcpRpcError);
+      lease.release();
+
+      const again = await pool.acquire(k);
+      expect(createClient).toHaveBeenCalledTimes(1);
+      expect(again.client).toBe(lease.client);
+      expect(again.sessionId).toBe(lease.sessionId);
+      expect(clients[0]!.close).not.toHaveBeenCalled();
+      again.release();
+    },
+  );
+
+  it("spawns no replacement when dispose() lands during the rebuild window", async () => {
+    const { createClient: createBase, clients } = fakeFactory([() => transportCrash()]);
+    let unblockClose!: () => void;
+    const closeGate = new Promise<void>((resolve) => {
+      unblockClose = resolve;
+    });
+    const createClient = vi.fn((k: PoolKey) => {
+      const client = createBase(k);
+      // The dead client's close stays in flight, holding the rebuild before it
+      // creates the replacement.
+      if (clients.length === 1) client.close = vi.fn(() => closeGate);
+      return client;
+    });
+    const pool = makePool({ createClient });
+    const k = key();
+
+    const lease = await pool.acquire(k);
+    await expect(promptOn(lease)).rejects.toBeInstanceOf(AcpRestartError);
+    lease.release();
+
+    const rebuilding = pool.acquire(k);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const disposing = pool.dispose();
+    unblockClose();
+
+    await disposing;
+    await expect(rebuilding).rejects.toThrow(/disposed|closed while rebuilding/);
+    expect(createClient).toHaveBeenCalledTimes(1);
+    expect(pool.liveCount).toBe(0);
+    expect(pool.pendingCount).toBe(0);
+  });
+
+  it("fails a rebuild whose ready never settles within the acquire timeout", async () => {
+    const { createClient: createBase, clients } = fakeFactory([() => transportCrash()]);
+    const neverReady = new Promise<void>(() => {});
+    const createClient = vi.fn((k: PoolKey) => {
+      const client = createBase(k);
+      if (clients.length === 2) client.init = vi.fn(() => neverReady);
+      return client;
+    });
+    const pool = makePool({ createClient, acquireTimeoutMs: 50 });
+    const k = key();
+
+    const lease = await pool.acquire(k);
+    await expect(promptOn(lease)).rejects.toBeInstanceOf(AcpRestartError);
+    lease.release();
+
+    const started = Date.now();
+    await expect(pool.acquire(k)).rejects.toThrow(/timed out rebuilding/);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(createClient).toHaveBeenCalledTimes(2);
+    expect(pool.pendingCount).toBe(0);
   });
 });
 
@@ -321,12 +414,10 @@ describe("DevinLanguageModel crash replay", () => {
     // Replay re-sends the history carried by this doStream call; no cache.
     expect(secondCall[1]).toEqual(firstCall[1]);
     expect(secondCall[2].signal).toBe(firstCall[2].signal);
-    // The retry reuses the same update sink and does not register a new
-    // permission handler on the replacement client.
+    // The retry reuses the same update sink; permission handlers belong to the
+    // pool's client factory and are covered by the pool-level rebuild test.
     expect(secondCall[2].onUpdate).toBe(firstCall[2].onUpdate);
     expect(secondCall[2].onUsage).toBe(firstCall[2].onUsage);
-    expect(first.setPermissionHandler).not.toHaveBeenCalled();
-    expect(second.setPermissionHandler).not.toHaveBeenCalled();
 
     expect(parts.some((part) => part.type === "text-delta" && part.delta === "recovered")).toBe(true);
     expect(parts.find((part) => part.type === "finish").finishReason).toEqual({
