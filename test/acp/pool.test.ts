@@ -221,7 +221,8 @@ describe("SessionPool capacity", () => {
     const leaseB = await bPending;
     expect(leaseB.client).not.toBe(a.client);
 
-    // The second A must not spawn while B owns the only capacity slot.
+    // The second A must not be registered while B owns the only capacity
+    // slot; it may already have pre-created a client (see round-3 accounting).
     await flushMicrotasks();
     expect(aAgain).toBeUndefined();
 
@@ -343,6 +344,66 @@ describe("SessionPool capacity", () => {
     expect(clients[1]!.close).toHaveBeenCalledTimes(1);
     a.release();
     c.release();
+  });
+
+  it("accounts for a pre-created client when a capacity acquire times out", async () => {
+    const { createClient, clients } = fakeFactory();
+    const pool = makePool({ createClient, maxProcesses: 2, acquireTimeoutMs: 20 });
+
+    const a = await pool.acquire(key("sess-1", "a"));
+    const b = await pool.acquire(key("sess-1", "b"));
+
+    await expect(pool.acquire(key("sess-1", "c"))).rejects.toThrow(/at capacity/);
+
+    // A + B registered; C's pre-created client was closed before the failure.
+    const created = vi.mocked(createClient).mock.calls.length;
+    const closed = clients.reduce((count, client) => count + client.close.mock.calls.length, 0);
+    expect(pool.liveCount + pool.pendingCount).toBe(created - closed);
+    expect(pool.pendingCount).toBe(0);
+    expect(clients[2]!.close).toHaveBeenCalledTimes(1);
+
+    await pool.dispose();
+    expect(pool.liveCount).toBe(0);
+    expect(pool.pendingCount).toBe(0);
+    expect(clients.every((client) => client.close.mock.calls.length === 1)).toBe(true);
+    a.release();
+    b.release();
+  });
+
+  it("dispose closes a pre-created client parked on capacity within the bound", async () => {
+    vi.useFakeTimers();
+    const { createClient, clients } = fakeFactory({
+      close: async (index) => {
+        if (index === 1) return new Promise<void>(() => {});
+      },
+    });
+    const pool = makePool({ createClient, maxProcesses: 1, acquireTimeoutMs: 30_000 });
+
+    const a = await pool.acquire(key("sess-1", "a"));
+    const bPending = pool.acquire(key("sess-1", "b")).then(
+      () => "lease",
+      (error: Error) => error.message,
+    );
+    await flushMicrotasks();
+
+    expect(createClient).toHaveBeenCalledTimes(2);
+    expect(pool.liveCount).toBe(1);
+    expect(pool.pendingCount).toBe(1);
+
+    const disposed = pool.dispose();
+    await vi.advanceTimersByTimeAsync(2_999);
+    // B's pre-created client is still tracked while its close hangs.
+    expect(pool.pendingCount).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await disposed;
+    expect(clients[0]!.close).toHaveBeenCalledTimes(1);
+    expect(clients[1]!.close).toHaveBeenCalledTimes(1);
+    expect(pool.liveCount).toBe(0);
+    expect(pool.pendingCount).toBe(0);
+
+    await expect(bPending).resolves.toMatch(/disposed/);
+    a.release();
   });
 
   it("still creates the replacement when an evicted client's close rejects", async () => {

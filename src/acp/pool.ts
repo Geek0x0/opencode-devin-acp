@@ -110,16 +110,18 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
  * (default 30s, spec §13.15) before failing with "previous turn".
  *
  * Lifecycle:
- * - Capacity: `maxProcesses` bounds both mapped entries and live clients.
- *   When a slot is needed the pool evicts the least recently used **idle**
- *   entry first (close, then await its drain). Only if no idle entry exists
- *   does it evict a busy LRU entry; that entry closes when its lease releases
- *   and the creating acquire waits for the drain. The wait is bounded by
- *   `acquireTimeoutMs`; on timeout the acquire fails with a "pool at capacity"
- *   error instead of silently overshooting the cap. The client factory is
- *   called before a victim is evicted (a throwing factory leaves warm entries
- *   untouched); a client created for an attempt that then times out or loses a
- *   race is closed best-effort.
+ * - Capacity: `maxProcesses` bounds real processes, counting both registered
+ *   entries and pre-created clients that are not registered yet
+ *   (`pendingClients`). When a slot is needed the pool evicts the least
+ *   recently used **idle** entry first (close, then await its drain). Only if
+ *   no idle entry exists does it evict a busy LRU entry; that entry closes when
+ *   its lease releases and the creating acquire waits for the drain. The wait
+ *   is bounded by `acquireTimeoutMs`; on timeout the acquire fails with a
+ *   "pool at capacity" error instead of silently overshooting the cap. The
+ *   client factory is called before a victim is evicted (a throwing factory
+ *   leaves warm entries untouched); a client created for an attempt that then
+ *   times out or loses a race is closed before the acquire fails and stays
+ *   tracked until that close settles.
  * - Idle TTL: each entry gets one `setTimeout`, cleared on every use (including
  *   acquire) and `unref()`d. The callback also bails when the entry is busy or
  *   pending. `idleTTLms <= 0` disables the reaper. No `setInterval`.
@@ -135,8 +137,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
  *   acquire from spawning a replacement until the old client is closed.
  * - `release()` is idempotent. Releasing an invalidated/evicted/closed entry
  *   only opens its mutex; it never re-registers the entry or schedules a TTL.
- * - `dispose()` closes every entry and empties `liveCount` within 3000ms even
- *   if a client's `close()` rejects or never settles. Later acquires throw.
+ * - `dispose()` closes every live entry and every pre-created client, and
+ *   empties `liveCount`/`pendingCount` within 3000ms even if a `close()`
+ *   rejects or never settles. Later acquires throw.
  *
  * `restartsUsed` is reserved for Task 9b's one-shot crash restart.
  */
@@ -149,6 +152,14 @@ export class SessionPool {
   private readonly entries = new Map<string, Entry>();
   /** Every entry whose client has not finished closing, mapped or not. */
   private readonly live = new Set<Entry>();
+  /**
+   * Clients created before a victim is evicted but not yet registered as an
+   * entry. They are real processes, so they count toward capacity and are
+   * closed by `dispose()` like live entries.
+   */
+  private readonly pendingClients = new Set<AcpClient>();
+  /** In-flight closes for `pendingClients`; keeps close idempotent. */
+  private readonly pendingCloses = new Map<AcpClient, Promise<void>>();
   /** Per-key close barriers; see `blockKey`/`openDrain`. */
   private readonly drains = new Map<string, Promise<void>>();
   /** Serializes capacity decisions so evictions cannot race each other. */
@@ -257,16 +268,25 @@ export class SessionPool {
     return this.live.size;
   }
 
+  /** Pre-created clients that are not yet registered as entries. */
+  get pendingCount(): number {
+    return this.pendingClients.size;
+  }
+
   private async doDispose(): Promise<void> {
     this.disposed = true;
     const entries = [...this.live];
+    const pending = [...this.pendingClients];
     for (const entry of entries) {
       entry.invalidated = true;
       this.clearTimer(entry);
       this.blockKey(entry);
     }
 
-    const closes = entries.map((entry) => this.closeEntry(entry));
+    const closes = [
+      ...entries.map((entry) => this.closeEntry(entry)),
+      ...pending.map((client) => this.closePendingClient(client)),
+    ];
     try {
       await withTimeout(Promise.all(closes), DISPOSE_TIMEOUT_MS, () => new Error("SessionPool.dispose timed out"));
     } catch {
@@ -279,6 +299,12 @@ export class SessionPool {
       this.clearTimer(entry);
       // Release any acquire still parked on this key; it re-checks `disposed`.
       this.openDrain(entry);
+    }
+    // A close that never settled is abandoned, but must not stay accounted as
+    // a live process after `dispose()` resolves.
+    for (const client of [...this.pendingClients]) {
+      this.pendingClients.delete(client);
+      this.pendingCloses.delete(client);
     }
   }
 
@@ -310,7 +336,7 @@ export class SessionPool {
           const existing = this.entries.get(mapKey);
           if (existing !== undefined) {
             if (isUsable(existing)) {
-              if (client !== undefined) void client.close().catch(() => {});
+              if (client !== undefined) void this.closePendingClient(client);
               existing.pending += 1;
               this.clearTimer(existing);
               return existing;
@@ -320,8 +346,13 @@ export class SessionPool {
             continue;
           }
 
-          if (this.entries.size < this.maxProcesses && this.live.size < this.maxProcesses) {
-            client ??= this.createClient(key);
+          // `pendingClients` are already-spawned processes: count them against
+          // the cap. A pending client may take the slot it just freed, so it
+          // may register at `<= max` while a not-yet-created client needs `<`.
+          const processCount = this.live.size + this.pendingClients.size;
+          const canRegister = client !== undefined ? processCount <= this.maxProcesses : processCount < this.maxProcesses;
+          if (this.entries.size < this.maxProcesses && canRegister) {
+            client = this.ensurePendingClient(key, client);
             return this.createEntry(key, mapKey, client);
           }
 
@@ -330,7 +361,7 @@ export class SessionPool {
           // created only when there is a victim to evict, not while waiting.
           const idle = this.pickVictim(true);
           if (idle !== undefined) {
-            client ??= this.createClient(key);
+            client = this.ensurePendingClient(key, client);
             const drain = this.markEvicted(idle);
             await withTimeout(drain, this.acquireTimeoutMs, () => this.capacityError());
             continue;
@@ -338,7 +369,7 @@ export class SessionPool {
 
           const busy = this.pickVictim(false);
           if (busy !== undefined) {
-            client ??= this.createClient(key);
+            client = this.ensurePendingClient(key, client);
             const drain = this.markEvicted(busy);
             await withTimeout(drain, this.acquireTimeoutMs, () => this.capacityError());
             continue;
@@ -351,8 +382,20 @@ export class SessionPool {
         }
       } catch (error) {
         // The factory succeeded but the entry was never registered (timeout,
-        // dispose, ...): close the orphan without blocking the failure.
-        if (client !== undefined) void client.close().catch(() => {});
+        // dispose, ...): close it before the acquire fails, bounded so a wedged
+        // transport cannot hold the caller. It stays tracked until close
+        // settles; `dispose()` waits on the same promise.
+        if (client !== undefined) {
+          try {
+            await withTimeout(
+              this.closePendingClient(client),
+              DISPOSE_TIMEOUT_MS,
+              () => new Error("SessionPool: timed out closing an unregistered client"),
+            );
+          } catch {
+            // Best effort: the close keeps running and stays tracked.
+          }
+        }
         throw error;
       }
     });
@@ -364,6 +407,7 @@ export class SessionPool {
     // `reserveEntry` secured capacity and created the client before any
     // eviction, so registration cannot fail because of the factory and cannot
     // evict a warm entry. This method only records the entry.
+    this.pendingClients.delete(client);
     const entry: Entry = {
       key: { ...key },
       mapKey,
@@ -433,6 +477,38 @@ export class SessionPool {
         this.scheduleIdle(entry);
       },
     };
+  }
+
+  /** Creates (once) and tracks a client that has not been registered yet. */
+  private ensurePendingClient(key: PoolKey, current: AcpClient | undefined): AcpClient {
+    if (current !== undefined) return current;
+    const client = this.createClient(key);
+    this.pendingClients.add(client);
+    return client;
+  }
+
+  /**
+   * Closes an unregistered client exactly once and drops it from accounting
+   * when the close settles. `dispose()` awaits the same promise.
+   */
+  private closePendingClient(client: AcpClient): Promise<void> {
+    const existing = this.pendingCloses.get(client);
+    if (existing !== undefined) return existing;
+    // Registered entries are owned by `closeEntry`; never double-close one.
+    if (!this.pendingClients.has(client)) return Promise.resolve();
+
+    const closing = (async () => {
+      try {
+        await client.close();
+      } catch {
+        // A rejecting close must not leak or fail the caller.
+      } finally {
+        this.pendingCloses.delete(client);
+        this.pendingClients.delete(client);
+      }
+    })();
+    this.pendingCloses.set(client, closing);
+    return closing;
   }
 
   private pickVictim(idleOnly: boolean): Entry | undefined {
